@@ -106,12 +106,10 @@ static bool nvm_area_blank(void) {
 bool nvm_format(void) {
     int err = lfs_format(&lfs, &cfg);
     if (err) {
-        error_printf("NVM: format failed (%d)
-", err);
+        error_printf("NVM: format failed (%d)\n", err);
         return false;
     }
-    info_printf("NVM: formatted
-");
+    info_printf("NVM: formatted\n");
     return true;
 }
 
@@ -124,12 +122,10 @@ int update_boot_count(void) {
         // `nvm_format yes` on the USB console formats it on purpose.
         if (!nvm_area_blank()) {
             error_printf("NVM: mount failed (%d) and the area isn't blank: not formatting it. "
-                         "Settings are at their defaults and won't be saved.
-", err);
+                         "Settings are at their defaults and won't be saved.\n", err);
             return -1;
         }
-        info_printf("NVM: blank, formatting
-");
+        info_printf("NVM: blank, formatting\n");
         if (!nvm_format()) return -1;
         err = lfs_mount(&lfs, &cfg);
         if (err) return -1;

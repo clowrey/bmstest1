@@ -86,7 +86,8 @@ bool isospi_write_read_blocking(uint8_t* tx_buf, uint8_t* rx_buf, size_t len, si
                 byte = (byte << 1) | 0x0;
             } else {
                 // invalid
-                error_printf("Invalid isoSPI nibble 0x%X on byte %d bit %d\n", nibble, (int)i, r);
+                // bench: no cell board
+                if(0) error_printf("Invalid isoSPI nibble 0x%X on byte %d bit %d\n", nibble, (int)i, r);
                 valid = false;
                 byte = (byte << 1) | 0x0;
             }
