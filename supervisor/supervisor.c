@@ -111,6 +111,12 @@ static void usb_vbus_sense_poll(void) {
 #define STATUS_PRINT_PERIOD_MS 10000
 
 static cell_snoop_t snoop;
+// Every symbol the snooper decoded, by value (0 idle, 6 data 0, 9 data 1, a
+// chip select, anything else counts as "other"), for the status print: it
+// shows whether the BMS's transmissions reach the receiver at all. In slow mode
+// the BMS only sends every 41s, so compare readings a minute or more apart.
+static uint32_t snoop_symbols[16];
+
 static sup_logic_t logic;
 static sup_frame_parser_t frame_parser;
 static uint32_t replies_sent;
@@ -335,6 +341,10 @@ static void print_status(void) {
         logic.good_scans, (unsigned long)logic.scans, (unsigned long)logic.incomplete_scans,
         (unsigned long)snoop.incomplete_scans, (unsigned long)crc_errors);
 
+    printf("  snooped symbols: idle %lu, d0 %lu, d1 %lu, cs %lu, other %lu\n",
+        (unsigned long)snoop_symbols[0], (unsigned long)snoop_symbols[6], (unsigned long)snoop_symbols[9],
+        (unsigned long)snoop_symbols[0xA], (unsigned long)(snoop_symbols[1] + snoop_symbols[2] + snoop_symbols[3] + snoop_symbols[4] + snoop_symbols[5] + snoop_symbols[7] + snoop_symbols[8] + snoop_symbols[0xB] + snoop_symbols[0xC] + snoop_symbols[0xD] + snoop_symbols[0xE] + snoop_symbols[0xF]));
+
     if(logic.have_map) {
         printf("  map: ");
         print_map(&logic.map);
@@ -445,6 +455,8 @@ static void poll_snoop(uint32_t now) {
     size_t len;
     while((len = isosnoop_read(buf, sizeof(buf))) > 0) {
         for(size_t i=0; i<len; i++) {
+            snoop_symbols[buf[i] >> 4]++;
+            snoop_symbols[buf[i] & 0xF]++;
             cell_snoop_feed(&snoop, buf[i]);
             if(cell_snoop_take_scan(&snoop)) {
                 sup_logic_on_scan(&logic, snoop.scan_mV, snoop.scan_module_ok, now);
