@@ -53,6 +53,10 @@ bool isospi_write_read_blocking(uint8_t* tx_buf, uint8_t* rx_buf, size_t len, si
     //char log[1000];
 
     bool valid = true;
+    // Bad bits are counted and reported once per frame: a frame with no BMB
+    // answering has hundreds, and a line each floods the console.
+    int invalid_bits = 0, first_byte = -1, first_bit = -1;
+    uint8_t first_nibble = 0;
     uint32_t carry_word = 0;
     for(size_t i=0; i<len; i++) {
         // We write 8 bits at a time
@@ -86,7 +90,11 @@ bool isospi_write_read_blocking(uint8_t* tx_buf, uint8_t* rx_buf, size_t len, si
                 byte = (byte << 1) | 0x0;
             } else {
                 // invalid
-                error_printf("Invalid isoSPI nibble 0x%X on byte %d bit %d\n", nibble, (int)i, r);
+                if(invalid_bits++ == 0) {
+                    first_byte = (int)i;
+                    first_bit = r;
+                    first_nibble = nibble;
+                }
                 valid = false;
                 byte = (byte << 1) | 0x0;
             }
@@ -97,6 +105,11 @@ bool isospi_write_read_blocking(uint8_t* tx_buf, uint8_t* rx_buf, size_t len, si
 
         // an inter-byte delay gives the other end time to process
         //sleep_us(2);
+    }
+
+    if(invalid_bits) {
+        error_printf("Invalid isoSPI nibbles: %d bits, first 0x%X on byte %d bit %d\n",
+            invalid_bits, first_nibble, first_byte, first_bit);
     }
 
     sleep_us(1);
