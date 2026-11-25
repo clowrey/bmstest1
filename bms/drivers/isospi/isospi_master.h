@@ -2,6 +2,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "isospi_polarity.h"
+
 #define ISOSPI_MASTER_SM 0
 
 // Defined in isospi_master.pio (via the generated isospi_master.pio.h)

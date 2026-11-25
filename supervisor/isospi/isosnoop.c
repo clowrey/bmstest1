@@ -2,6 +2,7 @@
 #include "isosnoop.pio.h"
 
 #include "../allocations.h"
+#include "drivers/isospi/isospi_polarity.h"
 
 #include "hardware/dma.h"
 #include "hardware/pio.h"
@@ -54,7 +55,7 @@ size_t isosnoop_read(uint8_t *out, size_t max_len) {
     size_t len = 0;
 
     while(last_write_addr != write_addr && len < max_len) {
-        out[len++] = *((uint8_t *)last_write_addr);
+        out[len++] = (uint8_t)isospi_rx_polarity(*((uint8_t *)last_write_addr));
         // Increment last_write_addr, wrapping within the (aligned) buffer
         last_write_addr =
             (last_write_addr & ~((1<<ISOSNOOP_BUFFER_BITS)-1))

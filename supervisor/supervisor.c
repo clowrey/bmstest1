@@ -14,6 +14,7 @@
 #include "supervisor_hmi.h"
 #include "supervisor_logic.h"
 #include "isospi/isosnoop.h"
+#include "drivers/isospi/isospi_polarity.h"
 
 #include "shared/cell_map.h"
 #include "shared/supervisor_protocol.h"
@@ -324,7 +325,8 @@ static void print_map(const cell_map_t *map) {
 
 static void print_status(void) {
     uint32_t now = now_ms();
-    printf("Supervisor %s (%s) | blocking:", state_name(logic.state), SUPERVISOR_CHEMISTRY_NAME);
+    printf("Supervisor %s (%s%s) | blocking:", state_name(logic.state), SUPERVISOR_CHEMISTRY_NAME,
+        ISOSPI_INVERT ? ", isoSPI inverted" : "");
     print_reasons(logic.reasons);
     if(logic.state == SUP_STATE_LATCHED) {
         printf(" | latched:");
@@ -508,6 +510,9 @@ int main() {
     printf("Supervisor starting: %s chemistry (cells %d-%d mV), board %s, protocol v%u\n",
         SUPERVISOR_CHEMISTRY_NAME, CELL_VOLTAGE_HARD_MIN_mV, CELL_VOLTAGE_HARD_MAX_mV,
         BMS_BOARD_NAME, SUP_PROTOCOL_VERSION);
+#if ISOSPI_INVERT
+    printf("isoSPI polarity: inverted\n");
+#endif
     printf("The cell map comes from the BMS. USB commands: s = status, r = last snooped scan\n");
 
     isosnoop_setup(

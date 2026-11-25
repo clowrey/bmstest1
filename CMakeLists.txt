@@ -126,6 +126,14 @@ if(BMS_ISOSNOOP)
     add_compile_definitions(BMS_ISOSNOOP=1)
 endif()
 
+# For a pack whose isoSPI pair reaches the board the other way round (see
+# bms/drivers/isospi/isospi_polarity.h). Build the supervisor with it too.
+option(ISOSPI_INVERT "Invert the isoSPI pulse polarity" OFF)
+if(ISOSPI_INVERT)
+    add_compile_definitions(ISOSPI_INVERT=1)
+    message(STATUS "isoSPI polarity: inverted")
+endif()
+
 target_compile_options(bms PUBLIC
     -Wall
     -Wextra

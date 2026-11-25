@@ -76,6 +76,13 @@ target_compile_definitions(supervisor PRIVATE
     PICO_STDIO_USB_STDOUT_TIMEOUT_US=5000
 )
 
+# Must match the BMS build (bms/drivers/isospi/isospi_polarity.h)
+option(ISOSPI_INVERT "Invert the isoSPI pulse polarity" OFF)
+if(ISOSPI_INVERT)
+    target_compile_definitions(supervisor PRIVATE ISOSPI_INVERT=1)
+    message(STATUS "isoSPI polarity: inverted")
+endif()
+
 target_compile_options(supervisor PRIVATE -Wall -Wextra)
 
 # No C++ (as for the BMS)

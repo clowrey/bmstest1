@@ -63,8 +63,8 @@ bool isospi_write_read_blocking(uint8_t* tx_buf, uint8_t* rx_buf, size_t len, si
         pio_sm_put_blocking(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM, tx_buf[i] << 24);
 
         // Each response bit is encoded as a nibble in a 32 bit word
-        uint32_t v = pio_sm_get_blocking(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM);
-        
+        uint32_t v = isospi_rx_polarity(pio_sm_get_blocking(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM));
+
         // Use the MSB nibble from the carry, and store the LSB nibble as the
         // next carry.
         int new_carry = (v & 0xf) << 28;

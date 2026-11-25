@@ -19,7 +19,7 @@ static struct {
 
 static void __not_in_flash_func(isospi_irq_handler)() {
     while (!pio_sm_is_rx_fifo_empty(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM)) {
-        uint32_t v = pio_sm_get(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM);
+        uint32_t v = isospi_rx_polarity(pio_sm_get(ISOSPI_MASTER_PIO, ISOSPI_MASTER_SM));
         
         // Use the MSB nibble from the carry, and store the LSB nibble as the
         // next carry.

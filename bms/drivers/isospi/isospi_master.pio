@@ -179,6 +179,13 @@ void isospi_master_program_init(PIO pio, uint tx_pin_base, uint rx_pin_base) {
     pio_gpio_init(pio, tx_pin_base);
     pio_gpio_init(pio, tx_pin_base + 1);
 
+#if defined(ISOSPI_INVERT) && ISOSPI_INVERT
+    // The pair is wired the other way round: invert the driver's data input,
+    // which flips every pulse we send (after pio_gpio_init, which may clear
+    // the override)
+    gpio_set_outover(tx_pin_base + 1, GPIO_OVERRIDE_INVERT);
+#endif
+
     // Inputs (we don't need the pio to own these)
     gpio_init(rx_pin_base);
     gpio_set_dir(rx_pin_base, GPIO_IN);

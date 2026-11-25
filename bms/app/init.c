@@ -144,6 +144,9 @@ static void init_model() {
     info_printf("Firmware %s\n", bms_build_version);
     info_printf("Pack profile: %s\n", BMS_PROFILE_NAME);
     info_printf("Board: %s\n", BMS_BOARD_NAME);
+#if ISOSPI_INVERT
+    info_printf("isoSPI polarity: inverted\n");
+#endif
     info_printf("Capacity: %.1fAh%s (nameplate %.1fAh)\n", get_actual_capacity_mC(&model) / 3600000.0f,
                 model.actual_capacity_mC > 0 ? "" : " from the profile", (float)NAMEPLATE_CAPACITY_AH);
 
