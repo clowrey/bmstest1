@@ -564,3 +564,16 @@ target_include_directories(test_duart_frame PRIVATE
     ../bms
 )
 add_test(NAME test_duart_frame COMMAND ${MEMORY_CHECK} test_duart_frame)
+
+# TI BQ796xx daisy-chain frames and wire decoding
+add_executable(test_bq796xx_frame
+    test_bq796xx_frame.c
+    ../bms/drivers/bq796xx/bq796xx_frame.c
+)
+target_link_libraries(test_bq796xx_frame PRIVATE cmocka)
+target_include_directories(test_bq796xx_frame PRIVATE
+    ${cmocka_SOURCE_DIR}/include
+    ../bms
+)
+add_test(NAME test_bq796xx_frame COMMAND ${MEMORY_CHECK} test_bq796xx_frame)
+
