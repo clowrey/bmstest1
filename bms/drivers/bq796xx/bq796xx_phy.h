@@ -43,6 +43,14 @@ void bq796xx_phy_update_timing(void);
 void bq796xx_phy_send_tone(bool positive, unsigned int couplets);
 void bq796xx_phy_send_frame(const uint8_t *frame, size_t len);
 
+// Bench test of the driver chip's timing, for a scope on the pair. Sends six
+// bursts of four half-bits (+ - + -) clocked in fine slots of two system clock
+// periods, and turns the driver off lead_slots before the last half-bit's
+// nominal end (negative: after it). hold keeps the data pin where it was while
+// the driver turns off; without it the pin drops together with the enable.
+// Returns the slot length in picoseconds; *half_slots is a half-bit in slots.
+unsigned int bq796xx_phy_send_test(int lead_slots, bool hold, unsigned int *half_slots);
+
 // Microseconds from a free-running clock, for timing out a wait
 uint32_t bq796xx_phy_now_us(void);
 

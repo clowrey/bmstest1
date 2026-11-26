@@ -173,6 +173,7 @@ const char *bq796xx_cli(char *args) {
         "initr <devices> [first address=1] (from the far end of the chain) | "
         "w <b|s|rev|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
         "cells [devices] | id [devices] | listen <ms> | raw [bytes] | cfg [name value] | stat | "
+        "txtest <lead slots> [hold=1] (driver timing pattern for a scope) | "
         "auto [0|1] (the automatic cycle; turn it off before sending anything else)";
 
     char *words[12];
@@ -200,6 +201,18 @@ const char *bq796xx_cli(char *args) {
             return "bq tone: 1 to 100 couplets";
         }
         bq796xx_phy_send_tone(words[2][0] == '+', (unsigned int)couplets);
+        return NULL;
+    } else if(strcmp(cmd, "txtest") == 0 && num_words >= 2) {
+        // Bench test of the driver chip's turn-off: see bq796xx_phy_send_test
+        int lead = (int)strtol(words[1], NULL, 0);
+        bool hold = num_words < 3 || strtol(words[2], NULL, 0) != 0;
+        unsigned int half = 0;
+        unsigned int slot_ps = bq796xx_phy_send_test(lead, hold, &half);
+        if(slot_ps == 0) {
+            return "bq txtest <lead slots> [hold=1]: the lead must leave at least two slots of the last half-bit";
+        }
+        info_printf("bq txtest: slot %u ps, half-bit %u slots, enable cut %d slots (%d ps) early, hold %d\n",
+            slot_ps, half, lead, lead * (int)slot_ps, hold);
         return NULL;
     } else if((strcmp(cmd, "init") == 0 || strcmp(cmd, "initr") == 0) && num_words >= 2) {
         int devices = (int)strtol(words[1], NULL, 0);

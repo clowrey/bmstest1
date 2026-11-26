@@ -171,6 +171,38 @@ void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
     transmit();
 }
 
+unsigned int bq796xx_phy_send_test(int lead_slots, bool hold, unsigned int *half_slots) {
+    const float clkdiv = 2.0f; // whole system clock periods, so the slots don't jitter
+    unsigned int slot_ps = (unsigned int)(clkdiv * 1e12f / (float)clock_get_hz(clk_sys));
+    unsigned int half = (250000u + slot_ps / 2) / slot_ps;
+    const unsigned int pitch = 800, bursts = 6;
+    if(half_slots) {
+        *half_slots = half;
+    }
+    if(lead_slots <= -(int)half || lead_slots >= (int)half - 1) {
+        return 0;
+    }
+
+    clear_slots();
+    for(unsigned int i=0; i<bursts; i++) {
+        size_t start = num_slots;
+        put(code_positive(), half);
+        put(code_negative(), half);
+        put(code_positive(), half);
+        put(code_negative(), (unsigned int)((int)half - lead_slots));
+        put(hold ? (code_negative() & 0x2u) : CODE_IDLE, half);
+        put(CODE_IDLE, (unsigned int)(pitch - (num_slots - start)));
+    }
+
+    uint16_t saved = bq796xx_phy_config.slot_ns_x16;
+    bq796xx_phy_config.slot_ns_x16 = (uint16_t)(slot_ps * 16u / 1000u); // for transmit's timeout
+    pio_sm_set_clkdiv(TX_PIO, TX_SM, clkdiv);
+    transmit();
+    bq796xx_phy_config.slot_ns_x16 = saved;
+    bq796xx_phy_update_timing();
+    return slot_ps;
+}
+
 void bq796xx_phy_send_frame(const uint8_t *frame, size_t len) {
     clear_slots();
     for(size_t i=0; i<len; i++) {
