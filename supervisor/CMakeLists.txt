@@ -40,9 +40,22 @@ message(STATUS "Supervisor chemistry: ${SUPERVISOR_CHEMISTRY}")
 include(${BMS_ROOT}/boards/boards.cmake)
 set(BMS_BOARD "" CACHE STRING "Board to build for (see boards/README.md)")
 
+# Which BMBs the pack has (the BMS's BMS_BMB_DRIVER): they talk differently,
+# so the cell voltages are decoded differently
+set(SUPERVISOR_BMB "bmb3y" CACHE STRING "BMBs to decode: bmb3y or bq796xx")
+set_property(CACHE SUPERVISOR_BMB PROPERTY STRINGS bmb3y bq796xx)
+if(SUPERVISOR_BMB STREQUAL "bmb3y")
+    set(SUPERVISOR_SNOOP_SOURCES cell_snoop.c)
+elseif(SUPERVISOR_BMB STREQUAL "bq796xx")
+    set(SUPERVISOR_SNOOP_SOURCES cell_snoop_bq796xx.c ${BMS_DIR}/drivers/bq796xx/bq796xx_frame.c)
+else()
+    message(FATAL_ERROR "SUPERVISOR_BMB must be bmb3y or bq796xx, not '${SUPERVISOR_BMB}'")
+endif()
+message(STATUS "Supervisor BMBs: ${SUPERVISOR_BMB}")
+
 add_executable(supervisor
     isospi/isosnoop.c
-    cell_snoop.c
+    ${SUPERVISOR_SNOOP_SOURCES}
     supervisor_logic.c
     supervisor_hmi.c
     supervisor.c
@@ -75,6 +88,14 @@ target_compile_definitions(supervisor PRIVATE
     # that is reading, while the snooper DMA and UART RX ring cover the wait.
     PICO_STDIO_USB_STDOUT_TIMEOUT_US=5000
 )
+
+if(SUPERVISOR_BMB STREQUAL "bq796xx")
+    # Inputs without a cell float to about half a volt on these chips
+    target_compile_definitions(supervisor PRIVATE
+        SUPERVISOR_BMB_BQ796XX=1
+        SUPERVISOR_ABSENT_CHANNEL_MAX_mV=1000
+    )
+endif()
 
 # Must match the BMS build (bms/drivers/isospi/isospi_polarity.h)
 option(ISOSPI_INVERT "Invert the isoSPI pulse polarity" OFF)

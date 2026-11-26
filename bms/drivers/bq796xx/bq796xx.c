@@ -193,7 +193,9 @@ bool bq796xx_auto = true;
 static bq796xx_reply_t replies[NUM_MODULES];
 
 // Every input's last reading, cell or not (the cells_raw console command)
-static int16_t input_mV[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE];
+static int16_t input_mV[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE] = {
+    [0 ... NUM_MODULES - 1] = { [0 ... BQ796XX_CELLS_PER_DEVICE - 1] = CELL_MV_NOT_READ }
+};
 // And every GPIO's divider ratio, in 1/10000
 static int16_t gpio_ratio_e4[NUM_MODULES][BQ796XX_GPIOS_PER_DEVICE];
 

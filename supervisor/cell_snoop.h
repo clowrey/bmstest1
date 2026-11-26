@@ -21,6 +21,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef SUPERVISOR_BMB_BQ796XX
+
+// Built for a pack with TI BQ796xx BMBs instead: see cell_snoop_bq796xx.c
+#include "drivers/bq796xx/bq796xx_frame.h"
+
+typedef struct {
+    bq796xx_line_t line;
+
+    // Scan being assembled
+    bool collecting;            // a cell voltage read is being answered
+    uint16_t pending_seen;      // modules that answered it
+    uint16_t pending_module_ok; // and whose readings can be used
+    int16_t pending_mV[CELL_MAP_CHANNELS];
+
+    // Last complete scan
+    bool scan_ready;
+    int16_t scan_mV[CELL_MAP_CHANNELS];
+    uint16_t scan_module_ok;
+
+    uint32_t scans;
+    uint32_t bank_reads; // cell voltage replies decoded
+    uint32_t module_crc_errors[CELL_MAP_MODULES]; // replies with a cell on the unmapped input
+    uint32_t incomplete_scans; // reads nobody answered, or with a reply cut off
+} cell_snoop_t;
+
+#else
+
 // A bank read's reply: a padding byte, then 9 bytes per module
 #define CELL_SNOOP_MAX_REPLY (1 + CELL_MAP_MODULES * 9)
 
@@ -50,9 +77,14 @@ typedef struct {
     uint32_t incomplete_scans; // banks missing or out of order
 } cell_snoop_t;
 
+#endif
+
 void cell_snoop_init(cell_snoop_t *snoop);
 // Feed one byte (two symbols) from the snooper
 void cell_snoop_feed(cell_snoop_t *snoop, uint8_t byte);
+// Call when the snooper has been quiet for a few ms: with BQ796xx BMBs a
+// scan can end that way, and a cut-off frame must not swallow the next one
+void cell_snoop_idle(cell_snoop_t *snoop);
 // If a new complete scan is available, clear the flag and return true. The
 // scan is then in scan_mV (CELL_MV_NOT_READ on modules with a bad CRC) and
 // scan_module_ok (bit n set if module n read cleanly).

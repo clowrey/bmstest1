@@ -547,9 +547,13 @@ static bool poll_internal_serial(uint32_t now) {
 }
 
 static void poll_snoop(uint32_t now) {
+    static uint32_t last_symbols_ms;
+    static bool told_idle = true;
     uint8_t buf[256];
     size_t len;
+    bool got_any = false;
     while((len = isosnoop_read(buf, sizeof(buf))) > 0) {
+        got_any = true;
         for(size_t i=0; i<len; i++) {
             snoop_symbols[buf[i] >> 4]++;
             snoop_symbols[buf[i] & 0xF]++;
@@ -560,6 +564,18 @@ static void poll_snoop(uint32_t now) {
             if(cell_snoop_take_scan(&snoop)) {
                 sup_logic_on_scan(&logic, snoop.scan_mV, snoop.scan_module_ok, now);
             }
+        }
+    }
+
+    // Tell the decoder when the line has gone quiet
+    if(got_any) {
+        last_symbols_ms = now;
+        told_idle = false;
+    } else if(!told_idle && now - last_symbols_ms >= 3) {
+        told_idle = true;
+        cell_snoop_idle(&snoop);
+        if(cell_snoop_take_scan(&snoop)) {
+            sup_logic_on_scan(&logic, snoop.scan_mV, snoop.scan_module_ok, now);
         }
     }
 }
@@ -613,6 +629,9 @@ int main() {
         BMS_BOARD_NAME, SUP_PROTOCOL_VERSION);
 #if ISOSPI_INVERT
     printf("isoSPI polarity: inverted\n");
+#endif
+#ifdef SUPERVISOR_BMB_BQ796XX
+    printf("Built for BQ796xx BMBs\n");
 #endif
     printf("The cell map comes from the BMS. USB commands: s = status, r = last snooped scan\n");
 #if SUPERVISOR_SNOOP_DUMP

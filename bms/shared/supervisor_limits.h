@@ -46,7 +46,11 @@
 
 // Minimum legitimate cell voltage, above which a cell counts as present (and
 // must also appear in the presence mask).
+// (BQ796xx inputs without a cell float much higher: a supervisor built for
+// them sets its own, see supervisor/CMakeLists.txt)
+#ifndef SUPERVISOR_ABSENT_CHANNEL_MAX_mV
 #define SUPERVISOR_ABSENT_CHANNEL_MAX_mV 10
+#endif
 
 // The BMS treats the contactor drivers as disabled without a supervisor reply
 // this recent

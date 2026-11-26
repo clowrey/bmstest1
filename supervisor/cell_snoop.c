@@ -163,6 +163,11 @@ void cell_snoop_feed(cell_snoop_t *snoop, uint8_t byte) {
     feed_symbol(snoop, byte & 0x0F);
 }
 
+void cell_snoop_idle(cell_snoop_t *snoop) {
+    // The transfers are delimited by chip selects: nothing to do
+    (void)snoop;
+}
+
 bool cell_snoop_take_scan(cell_snoop_t *snoop) {
     if(!snoop->scan_ready) {
         return false;

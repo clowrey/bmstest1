@@ -534,6 +534,29 @@ foreach(chemistry IN ITEMS lfp nmc)
     add_test(NAME test_supervisor_${chemistry} COMMAND ${MEMORY_CHECK} test_supervisor_${chemistry})
 endforeach()
 
+# The supervisor built for BQ796xx BMBs: decoding their cell voltage replies
+add_executable(test_supervisor_bq796xx
+    test_supervisor_bq796xx.c
+    ../bms/shared/cell_map.c
+    ../bms/shared/supervisor_protocol.c
+    ../bms/shared/duart_frame.c
+    ../bms/drivers/bq796xx/bq796xx_frame.c
+    ../supervisor/cell_snoop_bq796xx.c
+    ../supervisor/supervisor_logic.c
+)
+target_compile_definitions(test_supervisor_bq796xx PRIVATE
+    SUPERVISOR_CHEMISTRY_HEADER="chemistry/lfp.h"
+    SUPERVISOR_BMB_BQ796XX=1
+    SUPERVISOR_ABSENT_CHANNEL_MAX_mV=1000)
+target_link_libraries(test_supervisor_bq796xx PRIVATE cmocka m)
+target_include_directories(test_supervisor_bq796xx PRIVATE
+    ${cmocka_SOURCE_DIR}/include
+    include
+    ../bms
+    ../supervisor
+)
+add_test(NAME test_supervisor_bq796xx COMMAND ${MEMORY_CHECK} test_supervisor_bq796xx)
+
 # Every built-in pack profile's cell map passes the supervisor's checks
 file(GLOB BUILTIN_PROFILES RELATIVE ${CMAKE_CURRENT_LIST_DIR}/../profiles/builtin
     ${CMAKE_CURRENT_LIST_DIR}/../profiles/builtin/*.h)
