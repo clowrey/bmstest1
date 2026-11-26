@@ -118,6 +118,100 @@ static cell_snoop_t snoop;
 // the BMS only sends every 41s, so compare readings a minute or more apart.
 static uint32_t snoop_symbols[16];
 
+#ifndef SUPERVISOR_SNOOP_DUMP
+#define SUPERVISOR_SNOOP_DUMP 0
+#endif
+#if SUPERVISOR_SNOOP_DUMP
+// USB command d: record the raw snooper bytes (two symbols each, first symbol
+// in the high nibble) from the next non-idle one on, for SNOOP_DUMP_MS or
+// until the buffer is full, then print them as hex ("D <offset>: ..." lines).
+// "T <offset> <ms>" lines give where each burst starts (a pause of 2ms or
+// more before it) and when, counted from the first byte.
+#define SNOOP_DUMP_BYTES 65536
+#define SNOOP_DUMP_MS 3000
+#define SNOOP_DUMP_MARKS 1024
+#define SNOOP_DUMP_LINE_BYTES 32
+typedef enum { DUMP_IDLE, DUMP_ARMED, DUMP_RECORDING, DUMP_PRINT_MARKS, DUMP_PRINT_DATA } snoop_dump_state_t;
+static snoop_dump_state_t dump_state;
+static uint8_t dump_buf[SNOOP_DUMP_BYTES];
+static struct { uint32_t offset; uint32_t ms; } dump_marks[SNOOP_DUMP_MARKS];
+static uint32_t dump_len;
+static uint32_t dump_num_marks;
+static uint32_t dump_start_ms;
+static uint32_t dump_last_ms;
+static uint32_t dump_printed;
+
+static void snoop_dump_feed(uint8_t byte, uint32_t now) {
+    if(dump_state == DUMP_ARMED) {
+        if(byte == 0) {
+            return;
+        }
+        dump_state = DUMP_RECORDING;
+        dump_len = 0;
+        dump_num_marks = 0;
+        dump_start_ms = now;
+    }
+    if(dump_state != DUMP_RECORDING || dump_len >= SNOOP_DUMP_BYTES) {
+        return;
+    }
+    if((dump_len == 0 || now - dump_last_ms >= 2) && dump_num_marks < SNOOP_DUMP_MARKS) {
+        dump_marks[dump_num_marks].offset = dump_len;
+        dump_marks[dump_num_marks].ms = now - dump_start_ms;
+        dump_num_marks++;
+    }
+    dump_last_ms = now;
+    dump_buf[dump_len++] = byte;
+}
+
+// Prints a little per main loop pass, so the loop keeps its pace
+static void snoop_dump_poll(uint32_t now) {
+    if(dump_state == DUMP_RECORDING && (dump_len >= SNOOP_DUMP_BYTES || now - dump_start_ms >= SNOOP_DUMP_MS)) {
+        printf("D begin %lu bytes in %lu ms, %lu bursts%s\n", (unsigned long)dump_len,
+            (unsigned long)(dump_last_ms - dump_start_ms), (unsigned long)dump_num_marks,
+            ISOSPI_INVERT ? ", isoSPI inverted" : "");
+        dump_state = DUMP_PRINT_MARKS;
+        dump_printed = 0;
+    } else if(dump_state == DUMP_PRINT_MARKS) {
+        if(dump_printed < dump_num_marks) {
+            printf("T %lu %lu\n", (unsigned long)dump_marks[dump_printed].offset, (unsigned long)dump_marks[dump_printed].ms);
+            dump_printed++;
+        } else {
+            dump_state = DUMP_PRINT_DATA;
+            dump_printed = 0;
+        }
+    } else if(dump_state == DUMP_PRINT_DATA) {
+        if(dump_printed < dump_len) {
+            char line[2 * SNOOP_DUMP_LINE_BYTES + 1];
+            uint32_t n = dump_len - dump_printed;
+            if(n > SNOOP_DUMP_LINE_BYTES) {
+                n = SNOOP_DUMP_LINE_BYTES;
+            }
+            for(uint32_t i=0; i<n; i++) {
+                static const char hex[] = "0123456789abcdef";
+                line[2 * i] = hex[dump_buf[dump_printed + i] >> 4];
+                line[2 * i + 1] = hex[dump_buf[dump_printed + i] & 0xF];
+            }
+            line[2 * n] = 0;
+            printf("D %05lx: %s\n", (unsigned long)dump_printed, line);
+            dump_printed += n;
+        } else {
+            printf("D end\n");
+            dump_state = DUMP_IDLE;
+        }
+    }
+}
+
+static void snoop_dump_command(void) {
+    if(dump_state == DUMP_IDLE) {
+        dump_state = DUMP_ARMED;
+        printf("D armed: recording from the next symbol, %d ms or %d bytes\n", SNOOP_DUMP_MS, SNOOP_DUMP_BYTES);
+    } else if(dump_state == DUMP_ARMED) {
+        dump_state = DUMP_IDLE;
+        printf("D cancelled, no symbol seen\n");
+    }
+}
+#endif
+
 static sup_logic_t logic;
 static sup_frame_parser_t frame_parser;
 static uint32_t replies_sent;
@@ -459,6 +553,9 @@ static void poll_snoop(uint32_t now) {
         for(size_t i=0; i<len; i++) {
             snoop_symbols[buf[i] >> 4]++;
             snoop_symbols[buf[i] & 0xF]++;
+#if SUPERVISOR_SNOOP_DUMP
+            snoop_dump_feed(buf[i], now);
+#endif
             cell_snoop_feed(&snoop, buf[i]);
             if(cell_snoop_take_scan(&snoop)) {
                 sup_logic_on_scan(&logic, snoop.scan_mV, snoop.scan_module_ok, now);
@@ -473,6 +570,10 @@ static void poll_usb_commands(void) {
         print_scan();
     } else if(c == 's') {
         print_status();
+#if SUPERVISOR_SNOOP_DUMP
+    } else if(c == 'd') {
+        snoop_dump_command();
+#endif
     }
 }
 
@@ -514,6 +615,9 @@ int main() {
     printf("isoSPI polarity: inverted\n");
 #endif
     printf("The cell map comes from the BMS. USB commands: s = status, r = last snooped scan\n");
+#if SUPERVISOR_SNOOP_DUMP
+    printf("Raw snoop dump build: d = record and print the raw symbols\n");
+#endif
 
     isosnoop_setup(
         PIN_ISOSPI_RX_HIGH,
@@ -577,6 +681,9 @@ int main() {
         }
 
         poll_usb_commands();
+#if SUPERVISOR_SNOOP_DUMP
+        snoop_dump_poll(now);
+#endif
 #if USB_VBUS_SENSE
         usb_vbus_sense_poll();
 #endif

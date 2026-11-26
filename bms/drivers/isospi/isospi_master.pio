@@ -176,8 +176,20 @@ pio_sm_config cs_program_config;
 
 void isospi_master_program_init(PIO pio, uint tx_pin_base, uint rx_pin_base) {
     // Outputs
+#if defined(ISOSPI_LISTEN_ONLY) && ISOSPI_LISTEN_ONLY
+    // Never drive the line (another master owns the chain and we only want to
+    // listen): the pins stay plain GPIO outputs held low, so the driver is
+    // never enabled whatever the PIO programs do
+    gpio_init(tx_pin_base);
+    gpio_put(tx_pin_base, false);
+    gpio_set_dir(tx_pin_base, GPIO_OUT);
+    gpio_init(tx_pin_base + 1);
+    gpio_put(tx_pin_base + 1, false);
+    gpio_set_dir(tx_pin_base + 1, GPIO_OUT);
+#else
     pio_gpio_init(pio, tx_pin_base);
     pio_gpio_init(pio, tx_pin_base + 1);
+#endif
 
 #if defined(ISOSPI_INVERT) && ISOSPI_INVERT
     // The pair is wired the other way round: invert the driver's data input,

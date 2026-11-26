@@ -134,6 +134,15 @@ if(ISOSPI_INVERT)
     message(STATUS "isoSPI polarity: inverted")
 endif()
 
+# Debugging only: the BMS never transmits on isoSPI, so the board can sit on a
+# chain that another master (a stock BMS) is driving while the supervisor
+# listens. The BMS reads no cells in this build.
+option(ISOSPI_LISTEN_ONLY "Never transmit on isoSPI (listen to another master)" OFF)
+if(ISOSPI_LISTEN_ONLY)
+    add_compile_definitions(ISOSPI_LISTEN_ONLY=1)
+    message(STATUS "isoSPI: listen only")
+endif()
+
 target_compile_options(bms PUBLIC
     -Wall
     -Wextra

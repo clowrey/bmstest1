@@ -147,6 +147,9 @@ static void init_model() {
 #if ISOSPI_INVERT
     info_printf("isoSPI polarity: inverted\n");
 #endif
+#if defined(ISOSPI_LISTEN_ONLY) && ISOSPI_LISTEN_ONLY
+    info_printf("isoSPI: listen only, this build never transmits\n");
+#endif
     info_printf("Capacity: %.1fAh%s (nameplate %.1fAh)\n", get_actual_capacity_mC(&model) / 3600000.0f,
                 model.actual_capacity_mC > 0 ? "" : " from the profile", (float)NAMEPLATE_CAPACITY_AH);
 

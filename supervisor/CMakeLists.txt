@@ -83,6 +83,14 @@ if(ISOSPI_INVERT)
     message(STATUS "isoSPI polarity: inverted")
 endif()
 
+# Debugging only: USB command d records the raw snooped symbols and prints them
+# as hex, for traffic the cell decoder doesn't understand
+option(SUPERVISOR_SNOOP_DUMP "Add the raw isoSPI symbol dump (USB command d)" OFF)
+if(SUPERVISOR_SNOOP_DUMP)
+    target_compile_definitions(supervisor PRIVATE SUPERVISOR_SNOOP_DUMP=1)
+    message(STATUS "Supervisor: raw snoop dump enabled")
+endif()
+
 target_compile_options(supervisor PRIVATE -Wall -Wextra)
 
 # No C++ (as for the BMS)
