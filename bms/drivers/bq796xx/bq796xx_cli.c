@@ -74,13 +74,15 @@ static const char *cli_config(char *name, char *value) {
             c->rx_inverted = v != 0;
         } else if(strcmp(name, "rxinv") == 0) {
             c->rx_inverted = v != 0;
+        } else if(strcmp(name, "hold") == 0) {
+            c->hold_data = v != 0;
         } else {
-            return "bq cfg: slot 1600-16000 (1/16 ns), pitch 26-63, tonehalf 1-16, tonepitch 2-63, txinv 0|1, rxinv 0|1";
+            return "bq cfg: slot 1600-16000 (1/16 ns), pitch 26-63, tonehalf 1-16, tonepitch 2-63, txinv 0|1, rxinv 0|1, hold 0|1";
         }
     }
-    info_printf("bq cfg: slot %u (%.1f ns), pitch %u, tonehalf %u, tonepitch %u, txinv %d, rxinv %d\n",
+    info_printf("bq cfg: slot %u (%.1f ns), pitch %u, tonehalf %u, tonepitch %u, txinv %d, rxinv %d, hold %d\n",
         c->slot_ns_x16, (double)c->slot_ns_x16 / 16.0, c->byte_pitch_slots, c->tone_half_slots,
-        c->tone_pitch_slots, c->tx_inverted, c->rx_inverted);
+        c->tone_pitch_slots, c->tx_inverted, c->rx_inverted, c->hold_data);
     return NULL;
 }
 

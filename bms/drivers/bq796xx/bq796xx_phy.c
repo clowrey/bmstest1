@@ -36,6 +36,7 @@ bq796xx_phy_config_t bq796xx_phy_config = {
     .tone_pitch_slots = 44,
     .tx_inverted = ISOSPI_INVERT,
     .rx_inverted = false, // isosnoop_read already applies ISOSPI_INVERT
+    .hold_data = true,
 };
 
 static uint32_t words[MAX_WORDS];
@@ -88,6 +89,26 @@ static void put_bit(bool one) {
     put(one ? code_negative() : code_positive(), 1);
 }
 
+// The gap after a byte or a tone couplet. The driver turns off more slowly than
+// its data input acts, so dropping both pins together lets it drive the other
+// way for a few nanoseconds: a kick of the opposite sign on the pair. So the
+// first idle slot keeps the data pin where the last pulse had it, and the last
+// one already has it where the next pulse wants it; it only moves while the
+// driver is off.
+static void put_gap(unsigned int count, uint32_t next_code) {
+    if(count == 0) {
+        return;
+    }
+    if(!bq796xx_phy_config.hold_data || count < 3 || num_slots == 0) {
+        put(CODE_IDLE, count);
+        return;
+    }
+    uint32_t last = (words[(num_slots - 1) / SLOTS_PER_WORD] >> (2 * ((num_slots - 1) % SLOTS_PER_WORD))) & 0x3u;
+    put(last & 0x2u, 1);
+    put(CODE_IDLE, count - 2);
+    put(next_code & 0x2u, 1);
+}
+
 static void put_byte(uint8_t byte, bool start_of_frame) {
     size_t start = num_slots;
     put(code_positive(), 1); // preamble
@@ -101,7 +122,7 @@ static void put_byte(uint8_t byte, bool start_of_frame) {
     put(code_negative(), 1); // postamble
     size_t used = num_slots - start;
     if(bq796xx_phy_config.byte_pitch_slots > used) {
-        put(CODE_IDLE, (unsigned int)(bq796xx_phy_config.byte_pitch_slots - used));
+        put_gap((unsigned int)(bq796xx_phy_config.byte_pitch_slots - used), code_positive());
     }
 }
 
@@ -144,7 +165,7 @@ void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
         put(positive ? code_negative() : code_positive(), c->tone_half_slots);
         size_t used = num_slots - start;
         if(c->tone_pitch_slots > used) {
-            put(CODE_IDLE, (unsigned int)(c->tone_pitch_slots - used));
+            put_gap((unsigned int)(c->tone_pitch_slots - used), positive ? code_positive() : code_negative());
         }
     }
     transmit();

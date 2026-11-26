@@ -28,6 +28,7 @@ typedef struct {
     uint8_t tone_pitch_slots;  // start of one couplet to the next (44 = 11us)
     bool tx_inverted;          // swap + and - on transmit
     bool rx_inverted;          // swap + and - on receive
+    bool hold_data;            // keep the driver's data pin where it was while the driver turns off
 } bq796xx_phy_config_t;
 
 extern bq796xx_phy_config_t bq796xx_phy_config;
