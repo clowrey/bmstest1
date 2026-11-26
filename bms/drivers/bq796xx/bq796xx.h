@@ -45,8 +45,10 @@ int bq796xx_read(bq796xx_req_t type, uint8_t dev, uint16_t reg, size_t count,
                  bq796xx_reply_t *replies, int max_replies);
 
 // Wake the chain and give every device its address (first_address upwards),
-// as the stock BMS does. Returns the number of devices that answer afterwards.
-int bq796xx_start_chain(int num_devices, int first_address);
+// as the stock BMS does. reverse is for a board on the far end of the chain
+// (next to the device that is top of the stack in the normal direction).
+// Returns the number of devices that answer afterwards.
+int bq796xx_start_chain(int num_devices, int first_address, bool reverse);
 
 void bq796xx_tick(bms_model_t *model);
 

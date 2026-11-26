@@ -83,7 +83,7 @@ static void wait_ms(uint32_t ms) {
     sleep_ms(ms);
 }
 
-int bq796xx_start_chain(int num_devices, int first_address) {
+int bq796xx_start_chain(int num_devices, int first_address, bool reverse) {
     static bq796xx_reply_t replies[BQ796XX_MAX_DEVICES];
     const uint8_t zeros[8] = {0};
 
@@ -96,14 +96,26 @@ int bq796xx_start_chain(int num_devices, int first_address) {
     bq796xx_phy_send_tone(true, BQ796XX_TONE_WAKE);
     wait_ms((uint32_t)(10 * num_devices + 10));
 
+    uint8_t direction = 0;
+    uint16_t address_reg = BQ796XX_REG_DIR0_ADDR;
+    if(reverse) {
+        // We are on the far end of the chain: a reset leaves every device
+        // expecting commands from the other side, and only this request type
+        // is accepted from ours. It turns them all round.
+        direction = BQ796XX_CONTROL1_DIR_SEL;
+        address_reg = BQ796XX_REG_DIR1_ADDR;
+        bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE_REVERSE, 0, BQ796XX_REG_COMM_CTRL, BQ796XX_COMM_CTRL_STACK_DEV);
+        bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE_REVERSE, 0, BQ796XX_REG_CONTROL1, direction);
+    }
+
     // A reset leaves the link's clock recovery unsynchronised: a dummy write first
     bq796xx_write(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_OTP_ECC_DATAIN1, zeros, 8);
 
     // In address-write mode each device keeps the next address frame for
     // itself and only then passes later frames on
-    bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CONTROL1, BQ796XX_CONTROL1_ADDR_WR);
+    bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CONTROL1, direction | BQ796XX_CONTROL1_ADDR_WR);
     for(int i=0; i<num_devices; i++) {
-        bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_DIR0_ADDR, (uint8_t)(first_address + i));
+        bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, address_reg, (uint8_t)(first_address + i));
     }
 
     bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_COMM_CTRL, BQ796XX_COMM_CTRL_STACK_DEV);
@@ -113,7 +125,7 @@ int bq796xx_start_chain(int num_devices, int first_address) {
     // And a dummy read to synchronise the other direction; its replies may be damaged
     bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_OTP_ECC_DATAIN1, 8, replies, num_devices);
 
-    return bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_DIR0_ADDR, 1, replies, num_devices);
+    return bq796xx_read(BQ796XX_REQ_STACK_READ, 0, address_reg, 1, replies, num_devices);
 }
 
 void bq796xx_tick(bms_model_t *model) {
@@ -153,6 +165,8 @@ static bool parse_target(const char *word, bool is_read, bq796xx_req_t *type, ui
         *type = is_read ? BQ796XX_REQ_BROADCAST_READ : BQ796XX_REQ_BROADCAST_WRITE;
     } else if(strcmp(word, "s") == 0) {
         *type = is_read ? BQ796XX_REQ_STACK_READ : BQ796XX_REQ_STACK_WRITE;
+    } else if(strcmp(word, "rev") == 0 && !is_read) {
+        *type = BQ796XX_REQ_BROADCAST_WRITE_REVERSE;
     } else if(word[0] == 'd' && word[1]) {
         *type = is_read ? BQ796XX_REQ_SINGLE_READ : BQ796XX_REQ_SINGLE_WRITE;
         *dev = (uint8_t)strtoul(&word[1], NULL, 0);
@@ -275,7 +289,8 @@ const char *bq796xx_cli(char *args) {
     static bq796xx_reply_t replies[BQ796XX_MAX_DEVICES];
     static const char usage[] =
         "bq wake | s2a | tone <couplets> <+|-> | init <devices> [first address=1] | "
-        "w <b|s|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
+        "initr <devices> [first address=1] (from the far end of the chain) | "
+        "w <b|s|rev|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
         "cells [devices] | id [devices] | listen <ms> | cfg [name value] | stat";
 
     char *words[12];
@@ -304,14 +319,15 @@ const char *bq796xx_cli(char *args) {
         }
         bq796xx_phy_send_tone(words[2][0] == '+', (unsigned int)couplets);
         return NULL;
-    } else if(strcmp(cmd, "init") == 0 && num_words >= 2) {
+    } else if((strcmp(cmd, "init") == 0 || strcmp(cmd, "initr") == 0) && num_words >= 2) {
         int devices = (int)strtol(words[1], NULL, 0);
         int first = num_words >= 3 ? (int)strtol(words[2], NULL, 0) : 1;
         if(devices < 1 || devices > BQ796XX_MAX_DEVICES) {
             return "bq init: 1 to 16 devices";
         }
-        int n = bq796xx_start_chain(devices, first);
-        info_printf("bq init: %d of %d devices answer\n", n, devices);
+        bool reverse = strcmp(cmd, "initr") == 0;
+        int n = bq796xx_start_chain(devices, first, reverse);
+        info_printf("bq %s: %d of %d devices answer\n", cmd, n, devices);
         return NULL;
     } else if(strcmp(cmd, "w") == 0 && num_words >= 4) {
         bq796xx_req_t type;
