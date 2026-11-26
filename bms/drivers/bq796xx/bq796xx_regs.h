@@ -22,9 +22,14 @@
 #define BQ796XX_REG_ADC_CTRL1           0x030D
 #define BQ796XX_REG_ADC_CTRL2           0x030E
 #define BQ796XX_REG_ADC_CTRL3           0x030F
-#define BQ796XX_REG_CB_CELL16_CTRL      0x0318 // down to cell 1 at 0x0327
-#define BQ796XX_REG_BAL_CTRL1           0x032E
+#define BQ796XX_REG_CB_CELL16_CTRL      0x0318 // balance timer of input n at 0x0318 + (16 - n)
+#define BQ796XX_REG_CB_CELL8_CTRL       0x0320
+#define BQ796XX_REG_CB_CELL1_CTRL       0x0327
+#define BQ796XX_REG_VCB_DONE_THRESH     0x032A // reset 0: no stop on cell voltage
+#define BQ796XX_REG_OTCB_THRESH         0x032B
+#define BQ796XX_REG_BAL_CTRL1           0x032E // DUTY, auto balancing only
 #define BQ796XX_REG_BAL_CTRL2           0x032F
+#define BQ796XX_REG_BAL_CTRL3           0x0330
 #define BQ796XX_REG_FAULT_RST1          0x0331
 #define BQ796XX_REG_FAULT_RST2          0x0332
 #define BQ796XX_REG_OTP_ECC_DATAIN1     0x0343 // 8 bytes written and read as a dummy to sync the link
@@ -37,6 +42,8 @@
 #define BQ796XX_REG_FAULT_SUMMARY       0x052D
 #define BQ796XX_REG_FAULT_COMM1         0x0530
 #define BQ796XX_REG_FAULT_SYS           0x0536
+#define BQ796XX_REG_CB_COMPLETE1        0x0556 // inputs 16-9 done, then CB_COMPLETE2 for 8-1
+#define BQ796XX_REG_BAL_TIME            0x0558
 #define BQ796XX_REG_VCELL16_HI          0x0568 // cell n at 0x0568 + 2 * (16 - n)
 #define BQ796XX_REG_BUSBAR_HI           0x0588
 #define BQ796XX_REG_TSREF_HI            0x058C
@@ -60,6 +67,56 @@
 
 // Main ADC: go, continuous
 #define BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS 0x06
+
+// --- Cell balancing (datasheet SLUSE81F, 7.3.3 and 7.5.4.7) ---
+//
+// Each input has a FET across it, in series with the board's resistors. A
+// non-zero CB_CELLn_CTRL arms input n; nothing changes until BAL_GO is
+// written, which samples every balancing register at once and starts the
+// timers. A FET goes off when its timer runs out, and the timers run in the
+// chip, also in SLEEP mode: balancing carries on there. Writing the timers to
+// zero and BAL_GO again stops it.
+//
+// With AUTO_BAL = 0 (manual control) the chip turns on exactly the armed
+// inputs, and refuses the whole set (BAL_STAT[INVALID_CBCONF], nothing turns
+// on) if more than eight are armed or, with DEV_CONF[NO_ADJ_CB] set (the
+// reset value), two neighbouring inputs are. With NO_ADJ_CB clear, two in a
+// row are allowed and three are not.
+//
+// The chip pauses balancing by itself (FETs off, timers frozen,
+// BAL_STAT[CB_INPAUSE] and [OT_PAUSE_DET]) while its die near the FETs is
+// above 105C, resuming 10C lower. A second pause, on the thermistor inputs
+// (OTCB_EN, OTCB_THRESH), needs the OT protector running and is not used.
+// Rated for 240mA per input with eight on at 75C ambient; FET 1.45-4.6 ohm.
+
+// CB_CELLn_CTRL TIME[4:0]
+#define BQ796XX_CB_TIME_STOP            0x00
+#define BQ796XX_CB_TIME_10S             0x01
+#define BQ796XX_CB_TIME_30S             0x02
+#define BQ796XX_CB_TIME_60S             0x03
+#define BQ796XX_CB_TIME_300S            0x04 // 0x05-0x10: 10 to 120 min in 10 min steps;
+                                             // 0x11-0x1F: 150 to 540 min in 30 min steps, then 600 min
+
+#define BQ796XX_CB_MAX_INPUTS           8    // armed at once per chip, manual control
+
+#define BQ796XX_DEV_CONF_NO_ADJ_CB      0x40
+
+#define BQ796XX_BAL_CTRL2_AUTO_BAL      0x01 // the chip alternates odd and even inputs itself
+#define BQ796XX_BAL_CTRL2_BAL_GO        0x02 // sample the balancing registers and start; clears itself
+#define BQ796XX_BAL_CTRL2_BAL_ACT_SLEEP    0x04 // when all timers are done: go to SLEEP
+#define BQ796XX_BAL_CTRL2_BAL_ACT_SHUTDOWN 0x08 // or to SHUTDOWN
+#define BQ796XX_BAL_CTRL2_OTCB_EN       0x10
+#define BQ796XX_BAL_CTRL2_FLTSTOP_EN    0x20 // any unmasked fault stops balancing
+#define BQ796XX_BAL_CTRL2_CB_PAUSE      0x40 // FETs off, timers frozen (acts at once)
+
+#define BQ796XX_BAL_STAT_CB_DONE        0x01 // every armed input has finished
+#define BQ796XX_BAL_STAT_MB_DONE        0x02
+#define BQ796XX_BAL_STAT_ABORTFLT       0x04 // stopped by a fault (FLTSTOP_EN)
+#define BQ796XX_BAL_STAT_CB_RUN         0x08 // at least one input balancing (also while paused)
+#define BQ796XX_BAL_STAT_MB_RUN         0x10
+#define BQ796XX_BAL_STAT_CB_INPAUSE     0x20
+#define BQ796XX_BAL_STAT_OT_PAUSE_DET   0x40 // paused for temperature
+#define BQ796XX_BAL_STAT_INVALID_CBCONF 0x80 // the armed set was refused at the last BAL_GO
 
 #define BQ796XX_CELLS_PER_DEVICE 16
 #define BQ796XX_GPIOS_PER_DEVICE 8

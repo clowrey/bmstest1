@@ -174,6 +174,7 @@ const char *bq796xx_cli(char *args) {
         "w <b|s|rev|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
         "cells [devices] | id [devices] | listen <ms> | raw [bytes] | cfg [name value] | stat | "
         "txtest <lead slots> [hold=1] (driver timing pattern for a scope) | "
+        "bal [off|on] (what is being balanced; off stops it and keeps it off) | "
         "auto [0|1] (the automatic cycle; turn it off before sending anything else)";
 
     char *words[12];
@@ -268,8 +269,22 @@ const char *bq796xx_cli(char *args) {
         }
         cli_listen((uint32_t)ms);
         return NULL;
+    } else if(strcmp(cmd, "bal") == 0) {
+        if(num_words >= 2) {
+            if(strcmp(words[1], "off") == 0) {
+                bq796xx_balancing_enable(&model, false);
+            } else if(strcmp(words[1], "on") == 0) {
+                bq796xx_balancing_enable(&model, true);
+            } else {
+                return "bq bal [off|on]";
+            }
+        }
+        bq796xx_print_balancing(&model);
+        return NULL;
     } else if(strcmp(cmd, "auto") == 0) {
         if(num_words >= 2) {
+            // Nothing is left balancing on the chips' timers alone
+            bq796xx_balancing_halt(&model);
             bq796xx_auto = strtol(words[1], NULL, 0) != 0;
             // Whatever was done by hand, the cycle starts from a fresh wake
             bq796xx_link_reset();

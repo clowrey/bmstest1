@@ -2,7 +2,9 @@
 #include "bq796xx_cells.h"
 #include "bq796xx_phy.h"
 
+#include "app/battery/balancing.h"
 #include "app/model.h"
+#include "app/state_machines/base.h"
 #include "config/limits.h"
 #include "drivers/bmb3y/bmb3y_cells.h"
 #include "drivers/bmb3y/bmb3y_power.h"
@@ -150,18 +152,30 @@ int bq796xx_start_chain(int num_devices, int first_address, bool reverse) {
 //   step 1  read every cell voltage
 //   step 2  read the thermistor inputs
 //   step 3  read the die temperatures, and take stock of the cycle
-//   step 5  in slow mode, put the chips to sleep until the next cycle
+//   step 4  run the balancing state machine and tell the chips what to balance
+//   step 5  while they may be balancing, read their balancing status
+//   step 6  in slow mode, put the chips to sleep until the next cycle
 // A chain that has just been woken is addressed and configured once its
 // devices have had time to pass the wake tone along.
 //
 // In slow mode the cycle is 41s, and the chips sleep in between: awake, each
 // draws about 10mA from its own cells.
+//
+// Balancing (see "Balancing" below and bq796xx_regs.h): the cells are read
+// before the chips are told what to balance, so a cycle's readings were taken
+// with whatever the cycle before asked for, and they are only stored if that
+// was nothing. Every few cycles the state machine asks for nothing, to get
+// readings that can be stored; that cycle is cut short at STEP_PAUSE_END, which
+// leaves the cells 180ms between the stop and the next read.
 
 #define STEP_START 0
 #define STEP_CELLS 1
 #define STEP_THERMISTORS 2
 #define STEP_DIE_TEMPS 3
-#define STEP_SLEEP 5
+#define STEP_BALANCE 4
+#define STEP_BALANCE_CHECK 5
+#define STEP_SLEEP 6
+#define STEP_PAUSE_END 12
 
 // Time steps to wait after a wake tone: up to 10ms per device
 #define WAKE_WAIT_STEPS ((10 * NUM_MODULES + 10 + TIMESTEP_PERIOD_MS - 1) / TIMESTEP_PERIOD_MS)
@@ -191,6 +205,22 @@ static struct {
 bool bq796xx_auto = true;
 
 static bq796xx_reply_t replies[NUM_MODULES];
+
+// What the chips have been told to balance, and what they say about it
+static struct {
+    bool enabled;                 // the console's switch (bq bal on|off)
+    uint16_t inputs[NUM_MODULES]; // armed inputs per chip: bit n-1 is input n
+    bool armed;                   // any input at all
+    bool may_run;                 // armed at some point, and not yet seen or known to have stopped
+    millis_t armed_millis;        // when the chips' timers were last started
+    bool settling;                // stopped so recently that the cells still read skewed
+    millis_t stop_millis;         // when they were last told to stop
+    uint8_t status[NUM_MODULES];  // BAL_STAT as last read
+    bool status_valid;
+    millis_t status_millis;
+    bool warned_refused, warned_still_running;
+    uint32_t starts, stops, repeated_stops, refused, dropped_requests;
+} balance = { .enabled = true };
 
 // Every input's last reading, cell or not (the cells_raw console command)
 static int16_t input_mV[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE] = {
@@ -376,6 +406,222 @@ static bool read_die_temperatures(bms_model_t *model) {
     return true;
 }
 
+// --- Balancing ---
+//
+// The shared state machine (app/battery/balancing.c) decides each cycle which
+// cells to bleed. Here its requests become the chips' per-input timers:
+// - only inputs that have a cell in the profile, and on each chip never two
+//   neighbours nor more than eight at once (the chip would refuse the lot);
+// - every armed input gets the shortest timer the chip has, 10s, and the
+//   timers are started again every cycle. If this controller stops talking,
+//   for whatever reason, the chips stop by themselves within those 10s;
+// - nothing stays armed when the chips are put to sleep or shut down
+//   (balancing carries on in SLEEP), nor in a cycle whose reads failed.
+
+#define BALANCE_TIMER BQ796XX_CB_TIME_10S
+#define BALANCE_TIMER_MS 10000
+// Readings taken sooner than this after a stop are not stored. (The stop in
+// a pause cycle is 180ms before the next read; one sent again by
+// balance_check 160ms.)
+#define BALANCE_SETTLE_MS 150
+// Manual control (we pick the inputs), no action when the timers end, no stop
+// on a fault (the chips flag their configuration CRC as one after bring_up's
+// writes, so that would stop everything), no thermistor pause (it needs the OT
+// protector set up; the chip's own die temperature pause is always on)
+#define BALANCE_START BQ796XX_BAL_CTRL2_BAL_GO
+
+_Static_assert(BQ796XX_MAPPED_INPUTS <= 16, "armed inputs are kept as 16-bit masks");
+
+// The inputs to arm on each chip for the state machine's requests (a mask of
+// cell numbers). Returns true if there are any.
+static bool balance_plan(const uint32_t *request_mask, uint16_t inputs[NUM_MODULES]) {
+    uint32_t cell_presence_mask[] = CELL_PRESENCE_MASK;
+    bool any = false;
+    int cell = 0;
+
+    for(int position=0; position<NUM_MODULES; position++) {
+        inputs[position] = 0;
+        int armed = 0;
+        int last_armed_input = -1;
+        for(int input=1; input<=BQ796XX_MAPPED_INPUTS; input++) {
+            int physical_index = bq796xx_physical_index(position, input);
+            if((cell_presence_mask[bmb3y_presence_word(physical_index)] & bmb3y_presence_bit(physical_index)) == 0) {
+                // No cell on this input: it has no cell number, and is never armed
+                continue;
+            }
+            int this_cell = cell++;
+            if(this_cell >= 32 * BMB3Y_PRESENCE_MASK_WORDS ||
+                    (request_mask[this_cell / 32] & (1u << (this_cell % 32))) == 0) {
+                continue;
+            }
+            if(input == last_armed_input + 1 || armed >= BQ796XX_CB_MAX_INPUTS) {
+                // The state machine already keeps neighbours apart; this is
+                // the chip's rule, kept here whatever it does
+                balance.dropped_requests++;
+                continue;
+            }
+            inputs[position] |= (uint16_t)(1u << (input - 1));
+            last_armed_input = input;
+            armed++;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Arm the given inputs and start (or restart) their timers
+static void balance_send(const uint16_t inputs[NUM_MODULES]) {
+    for(int position=0; position<NUM_MODULES; position++) {
+        // The register block starts with input 16 and ends with input 1
+        uint8_t timers[BQ796XX_CELLS_PER_DEVICE];
+        for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+            bool arm = (inputs[position] >> (input - 1)) & 1;
+            timers[BQ796XX_CELLS_PER_DEVICE - input] = arm ? BALANCE_TIMER : BQ796XX_CB_TIME_STOP;
+        }
+        uint8_t dev = (uint8_t)(BQ796XX_FIRST_ADDRESS + position);
+        bq796xx_write(BQ796XX_REQ_SINGLE_WRITE, dev, BQ796XX_REG_CB_CELL16_CTRL, &timers[0], 8);
+        bq796xx_write(BQ796XX_REQ_SINGLE_WRITE, dev, BQ796XX_REG_CB_CELL8_CTRL, &timers[8], 8);
+        balance.inputs[position] = inputs[position];
+    }
+    // Nothing above takes effect until this
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_BAL_CTRL2, BALANCE_START);
+    balance.armed = true;
+    balance.may_run = true;
+    balance.armed_millis = millis();
+    balance.starts++;
+}
+
+// Disarm every input of every chip
+static void balance_send_stop(void) {
+    const uint8_t zeros[8] = {0};
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CB_CELL16_CTRL, zeros, 8);
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CB_CELL8_CTRL, zeros, 8);
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_BAL_CTRL2, BALANCE_START);
+    if(balance.armed || balance.may_run) {
+        balance.settling = true;
+        balance.stop_millis = millis();
+    }
+    memset(balance.inputs, 0, sizeof(balance.inputs));
+    balance.armed = false;
+    balance.stops++;
+}
+
+// Whether readings taken now are skewed by balancing
+static bool balance_skews_readings(void) {
+    if(balance.settling && millis() - balance.stop_millis >= BALANCE_SETTLE_MS) {
+        balance.settling = false;
+    }
+    return balance.armed || balance.settling;
+}
+
+// The chips have been reset or shut down, which leaves nothing armed
+static void balance_forget(bms_model_t *model) {
+    memset(balance.inputs, 0, sizeof(balance.inputs));
+    balance.armed = false;
+    balance.may_run = false;
+    balance.settling = false;
+    balance.status_valid = false;
+    if(model) {
+        model->balancing_active = false;
+    }
+}
+
+// Have the state machine ask for nothing; end_session also drops what it
+// still meant to balance
+static void balance_hold(bms_model_t *model, bool end_session) {
+    balancing_sm_t *balancing_sm = &model->balancing_sm;
+    pause_balancing(balancing_sm);
+    balancing_sm->is_pause_cycle = false;
+    if(end_session) {
+        memset(balancing_sm->balance_time_remaining, 0, sizeof(balancing_sm->balance_time_remaining));
+        if(balancing_sm->state != BALANCING_STATE_IDLE) {
+            state_transition((sm_t*)balancing_sm, BALANCING_STATE_IDLE);
+        }
+    }
+}
+
+// Once a cycle, after its reads
+static void balance_step(bms_model_t *model) {
+    uint16_t inputs[NUM_MODULES];
+    bool any = false;
+
+    if(!balance.enabled) {
+        balance_hold(model, true);
+    } else if(link.cycle_failed || model->bmb_diag.presence_mismatch) {
+        // Not on a cycle that couldn't read the pack, nor on a pack that
+        // isn't the one the cell map describes
+        balance_hold(model, false);
+    } else {
+        // (it also counts down the cycles each cell still has to go)
+        balancing_sm_tick(model);
+        // Whatever it asks, nothing is armed in slow mode: the chips are
+        // about to be put to sleep
+        any = !model->cell_voltage_slow_mode &&
+            balance_plan(model->balancing_sm.balance_request_mask, inputs);
+    }
+
+    if(any) {
+        balance_send(inputs);
+    } else if(balance.may_run) {
+        balance_send_stop();
+    }
+}
+
+// The chips' own account, while it matters: makes sure a stop arrived
+static void balance_check(void) {
+    if(!balance.may_run) {
+        return;
+    }
+    bool timers_over = !balance.armed && millis() - balance.armed_millis > BALANCE_TIMER_MS * 3 / 2;
+
+    if(!read_all(BQ796XX_REG_BAL_STAT, 1, 0x0700000000000000)) {
+        balance.status_valid = false;
+        if(timers_over) {
+            balance.may_run = false;
+        }
+        return;
+    }
+
+    bool running = false;
+    bool refused = false;
+    for(int position=0; position<NUM_MODULES; position++) {
+        uint8_t status = replies[position].data[0];
+        balance.status[position] = status;
+        running = running || (status & BQ796XX_BAL_STAT_CB_RUN);
+        refused = refused || (balance.inputs[position] && (status & BQ796XX_BAL_STAT_INVALID_CBCONF));
+    }
+    balance.status_valid = true;
+    balance.status_millis = millis();
+
+    if(refused) {
+        balance.refused++;
+        if(!balance.warned_refused) {
+            warning_printf("BQ796xx: a chip refuses its balancing inputs (bq bal shows which)\n");
+        }
+    }
+    balance.warned_refused = refused;
+
+    if(balance.armed) {
+        return;
+    }
+    if(!running) {
+        balance.may_run = false;
+        balance.warned_still_running = false;
+    } else if(timers_over) {
+        // The timers ended long ago, so the flag doesn't mean what we take it to
+        if(!balance.warned_still_running) {
+            warning_printf("BQ796xx: a chip still reports balancing %ds after it was stopped\n",
+                (int)((millis() - balance.armed_millis) / 1000));
+            balance.warned_still_running = true;
+        }
+        balance.may_run = false;
+    } else {
+        // The stop didn't arrive everywhere
+        balance.repeated_stops++;
+        balance_send_stop();
+    }
+}
+
 // Wake the chips we put to sleep. A SLEEP to ACTIVE tone keeps their
 // addresses and settings, but the link needs its dummy frames again and the
 // ADC has stopped.
@@ -402,8 +648,14 @@ void bq796xx_tick(bms_model_t *model) {
             if(link.state == LINK_ASLEEP) {
                 wake_from_sleep();
             }
+            // Nothing balances in SHUTDOWN, but don't rely on the mode change
+            balance_send_stop();
             bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CONTROL1,
                 direction_bits() | BQ796XX_CONTROL1_GOTO_SHUTDOWN);
+        }
+        if(link.state != LINK_SHUTDOWN) {
+            balance_hold(model, false);
+            balance_forget(model);
         }
         link.state = LINK_SHUTDOWN;
         return;
@@ -423,6 +675,11 @@ void bq796xx_tick(bms_model_t *model) {
         link.timestep_offset = (link.timestep_offset - step) & period_mask;
         step = 0;
         link.period_mask = period_mask;
+    } else if(step == STEP_PAUSE_END && link.state == LINK_UP && model->balancing_sm.is_pause_cycle) {
+        // The state machine stopped balancing in this cycle to get readings
+        // it can use: take them now instead of waiting the cycle out
+        link.timestep_offset = (link.timestep_offset - step) & period_mask;
+        step = 0;
     }
 
     if(link.state == LINK_WAKING) {
@@ -446,7 +703,10 @@ void bq796xx_tick(bms_model_t *model) {
     if(step == STEP_START) {
         link.cycle_failed = false;
         if(link.state == LINK_DOWN || link.state == LINK_SHUTDOWN) {
+            // (the tone resets the chips, their balancing registers included)
             bq796xx_send_wake();
+            balance_hold(model, false);
+            balance_forget(model);
             link.wake_timestep = timestep();
             link.state = LINK_WAKING;
         } else if(link.state == LINK_ASLEEP) {
@@ -460,6 +720,9 @@ void bq796xx_tick(bms_model_t *model) {
     }
 
     if(step == STEP_CELLS) {
+        // These readings were taken with whatever the chips were last told
+        // to balance
+        model->balancing_active = balance_skews_readings();
         if(!read_cells(model)) {
             link.cycle_failed = true;
         }
@@ -485,7 +748,17 @@ void bq796xx_tick(bms_model_t *model) {
                 info_printf("BQ796xx exiting slow mode\n");
             }
         }
+    } else if(step == STEP_BALANCE) {
+        balance_step(model);
+    } else if(step == STEP_BALANCE_CHECK) {
+        balance_check();
     } else if(step == STEP_SLEEP && model->cell_voltage_slow_mode) {
+        if(balance.may_run) {
+            // Balancing carries on in SLEEP. The state machine asks for
+            // nothing in slow mode, so this is only for a stop that couldn't
+            // be confirmed.
+            balance_send_stop();
+        }
         bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CONTROL1,
             direction_bits() | BQ796XX_CONTROL1_GOTO_SLEEP);
         link.state = LINK_ASLEEP;
@@ -495,6 +768,88 @@ void bq796xx_tick(bms_model_t *model) {
 void bq796xx_link_reset(void) {
     link.state = LINK_DOWN;
     link.failed_cycles = 0;
+    balance_forget(NULL);
+}
+
+void bq796xx_balancing_halt(bms_model_t *model) {
+    balance_hold(model, false);
+    if(link.state == LINK_UP && (balance.armed || balance.may_run)) {
+        balance_send_stop();
+    }
+    model->balancing_active = false;
+}
+
+void bq796xx_balancing_enable(bms_model_t *model, bool enable) {
+    balance.enabled = enable;
+    if(!enable) {
+        balance_hold(model, true);
+        if(link.state == LINK_UP) {
+            // Whether we think anything is armed or not
+            balance_send_stop();
+        }
+    }
+}
+
+bool bq796xx_balancing_enabled(void) {
+    return balance.enabled;
+}
+
+uint16_t bq796xx_balancing_inputs(int position) {
+    return position >= 0 && position < NUM_MODULES ? balance.inputs[position] : 0;
+}
+
+void bq796xx_print_balancing(const bms_model_t *model) {
+    const balancing_sm_t *balancing_sm = &model->balancing_sm;
+    uint32_t cell_presence_mask[] = CELL_PRESENCE_MASK;
+
+    int cells_waiting = 0;
+    for(int cell=0; cell<NUM_CELLS; cell++) {
+        cells_waiting += balancing_sm->balance_time_remaining[cell] > 0;
+    }
+    info_printf("bq bal: %s, state machine %s (%d cells with time left%s), link %s\n",
+        balance.enabled ? "on" : "OFF (bq bal on allows it again)",
+        balancing_sm->state == BALANCING_STATE_ACTIVE ? "active" : "idle", cells_waiting,
+        balancing_sm->is_pause_cycle ? ", pausing for a reading" : "", bq796xx_link_state_name());
+
+    if(!balance.armed) {
+        info_printf("bq bal: nothing armed%s\n",
+            balance.may_run ? ", stop sent but not yet confirmed by the chips" : "");
+    }
+    for(int position=0; position<NUM_MODULES; position++) {
+        uint8_t status = balance.status_valid ? balance.status[position] : 0;
+        if(balance.inputs[position] == 0 && status == 0) {
+            continue;
+        }
+        char inputs[BQ796XX_CELLS_PER_DEVICE * 3 + 8] = "";
+        char cells[BQ796XX_CELLS_PER_DEVICE * 4 + 8] = "";
+        size_t inputs_len = 0, cells_len = 0;
+        for(int input=1; input<=BQ796XX_MAPPED_INPUTS; input++) {
+            if(((balance.inputs[position] >> (input - 1)) & 1) == 0) {
+                continue;
+            }
+            int cell = bmb3y_logical_index(cell_presence_mask, bq796xx_physical_index(position, input));
+            inputs_len += (size_t)snprintf(&inputs[inputs_len], sizeof(inputs) - inputs_len, " %d", input & 0x1f);
+            cells_len += (size_t)snprintf(&cells[cells_len], sizeof(cells) - cells_len, " %d", cell & 0x7f);
+        }
+        char flags[80] = "";
+        if(balance.status_valid) {
+            snprintf(flags, sizeof(flags), ", status 0x%02x%s%s%s%s%s%s", status,
+                (status & BQ796XX_BAL_STAT_CB_RUN) ? " running" : "",
+                (status & BQ796XX_BAL_STAT_CB_INPAUSE) ? " paused" : "",
+                (status & BQ796XX_BAL_STAT_OT_PAUSE_DET) ? " hot" : "",
+                (status & BQ796XX_BAL_STAT_INVALID_CBCONF) ? " REFUSED" : "",
+                (status & BQ796XX_BAL_STAT_CB_DONE) ? " done" : "",
+                (status & BQ796XX_BAL_STAT_ABORTFLT) ? " aborted" : "");
+        }
+        info_printf("BQ %d: inputs%s (cells%s)%s\n", position,
+            inputs_len ? inputs : " none", cells_len ? cells : " none", flags);
+    }
+    if(balance.status_valid) {
+        info_printf("bq bal: status read %lu ms ago\n", (unsigned long)(millis() - balance.status_millis));
+    }
+    info_printf("bq bal: %lu starts, %lu stops (%lu sent again), %lu refusals, %lu requests dropped\n",
+        (unsigned long)balance.starts, (unsigned long)balance.stops, (unsigned long)balance.repeated_stops,
+        (unsigned long)balance.refused, (unsigned long)balance.dropped_requests);
 }
 
 const char *bq796xx_link_state_name(void) {

@@ -3,10 +3,9 @@
 // Driver for packs whose BMBs are TI BQ796xx chips on a daisy chain (some
 // Tesla LFP packs), in place of bmb3y. Selected with -DBMS_BMB_DRIVER=bq796xx.
 //
-// bq796xx_tick() wakes and addresses the chain and then reads the cell
-// voltages, thermistors and die temperatures every cycle. Not done yet:
-// balancing, and the supervisor's own decoding of the replies (without which
-// the supervisor never enables the contactors).
+// bq796xx_tick() wakes and addresses the chain, then every cycle reads the
+// cell voltages, thermistors and die temperatures and has the chips balance
+// the cells the balancing state machine asks for.
 //
 // Pack profile settings (defaults in bq796xx.c):
 //   BQ796XX_REVERSE        1 if the board is on the far end of the chain
@@ -67,6 +66,18 @@ int bq796xx_start_chain(int num_devices, int first_address, bool reverse);
 extern bool bq796xx_auto;
 void bq796xx_link_reset(void);
 const char *bq796xx_link_state_name(void);
+
+// Balancing. The cycle does it by itself; these are for the console.
+// Switching it off stops the chips at once and keeps the state machine idle
+// until it is switched on again (not kept over a restart).
+void bq796xx_balancing_enable(bms_model_t *model, bool enable);
+bool bq796xx_balancing_enabled(void);
+// Stop whatever is balancing now, without switching it off (before the cycle
+// is stopped, which would otherwise leave it to the chips' timers)
+void bq796xx_balancing_halt(bms_model_t *model);
+// The inputs last armed on the chip at a chain position: bit n-1 is input n
+uint16_t bq796xx_balancing_inputs(int position);
+void bq796xx_print_balancing(const bms_model_t *model);
 
 // Print the last reading of every input, and every GPIO and die temperature
 void bq796xx_print_physical_cells(void);

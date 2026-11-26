@@ -600,31 +600,42 @@ target_include_directories(test_bq796xx_frame PRIVATE
 )
 add_test(NAME test_bq796xx_frame COMMAND ${MEMORY_CHECK} test_bq796xx_frame)
 
-# The BQ796xx read cycle against a simulated daisy chain, with the board on
-# either end of it
+# The BQ796xx read and balancing cycle against a simulated daisy chain, with
+# the board on either end of it. Once with a stand-in for the balancing state
+# machine that asks for what each test wants, once with the real one.
 foreach(direction forward reverse)
-    if(direction STREQUAL "forward")
+    foreach(balancing standin real)
         set(t test_bq796xx_tick)
-        set(reverse 0)
-    else()
-        set(t test_bq796xx_tick_reverse)
-        set(reverse 1)
-    endif()
-    add_executable(${t}
-        test_bq796xx_tick.c
-        ../bms/drivers/bq796xx/bq796xx.c
-        ../bms/drivers/bq796xx/bq796xx_frame.c
-        ../bms/sys/events/events.c
-        ../bms/app/state_machines/base.c
-    )
-    target_link_libraries(${t} PRIVATE cmocka m)
-    target_include_directories(${t} PRIVATE
-        ${cmocka_SOURCE_DIR}/include
-        include
-        ../bms
-    )
-    target_compile_definitions(${t} PRIVATE BQ796XX_REVERSE=${reverse})
-    bms_use_board(${t} rev0)
-    add_test(NAME ${t} COMMAND ${MEMORY_CHECK} ${t})
+        set(extra_sources "")
+        set(extra_definitions "")
+        if(balancing STREQUAL "real")
+            set(t test_bq796xx_balancing)
+            set(extra_sources ../bms/app/battery/balancing.c)
+            set(extra_definitions BQ796XX_TEST_REAL_BALANCING=1)
+        endif()
+        if(direction STREQUAL "forward")
+            set(reverse 0)
+        else()
+            set(t ${t}_reverse)
+            set(reverse 1)
+        endif()
+        add_executable(${t}
+            test_bq796xx_tick.c
+            ../bms/drivers/bq796xx/bq796xx.c
+            ../bms/drivers/bq796xx/bq796xx_frame.c
+            ../bms/sys/events/events.c
+            ../bms/app/state_machines/base.c
+            ${extra_sources}
+        )
+        target_link_libraries(${t} PRIVATE cmocka m)
+        target_include_directories(${t} PRIVATE
+            ${cmocka_SOURCE_DIR}/include
+            include
+            ../bms
+        )
+        target_compile_definitions(${t} PRIVATE BQ796XX_REVERSE=${reverse} ${extra_definitions})
+        bms_use_board(${t} rev0)
+        add_test(NAME ${t} COMMAND ${MEMORY_CHECK} ${t})
+    endforeach()
 endforeach()
 

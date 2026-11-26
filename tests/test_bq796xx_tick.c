@@ -1,7 +1,11 @@
 // The BQ796xx automatic cycle (bq796xx_tick), against a simulated daisy chain:
 // chips that need a wake tone and time to pass it on, take their addresses
-// one frame each, answer stack reads from the top down, and can be put to
-// sleep, shut down, or made to misbehave.
+// one frame each, answer stack reads from the top down, balance on their own
+// timers, and can be put to sleep, shut down, or made to misbehave.
+//
+// Built twice per chain direction: with a stand-in for the balancing state
+// machine that asks for exactly what a test tells it to, and (with
+// BQ796XX_TEST_REAL_BALANCING) with the real one.
 
 #include <stddef.h>
 #include <setjmp.h>
@@ -43,8 +47,43 @@ static uint32_t now_us;
 void sleep_us(uint64_t us) { now_us += (uint32_t)us; }
 void sleep_ms(uint32_t ms) { now_us += ms * 1000; }
 uint32_t bq796xx_phy_now_us(void) { return now_us; }
+uint32_t time_us_32(void) { return now_us; }
 
 bq796xx_phy_config_t bq796xx_phy_config;
+
+bms_model_t model;
+
+#ifndef BQ796XX_TEST_REAL_BALANCING
+// The balancing state machine's stand-in: asks for the cells in sm_request,
+// and for nothing in every cycle after sm_pause_after of them (0: never)
+static uint32_t sm_request[4];
+static int sm_pause_after;
+static int sm_cycles_since_pause;
+static int sm_ticks;
+
+void balancing_sm_tick(bms_model_t *model) {
+    balancing_sm_t *balancing_sm = &model->balancing_sm;
+    sm_ticks++;
+    balancing_sm->is_pause_cycle = sm_pause_after > 0 && sm_cycles_since_pause++ == sm_pause_after;
+    if(balancing_sm->is_pause_cycle) {
+        sm_cycles_since_pause = 0;
+        memset(balancing_sm->balance_request_mask, 0, sizeof(balancing_sm->balance_request_mask));
+    } else {
+        memcpy(balancing_sm->balance_request_mask, sm_request, sizeof(sm_request));
+    }
+}
+
+void pause_balancing(balancing_sm_t *balancing_sm) {
+    memset(balancing_sm->balance_request_mask, 0, sizeof(balancing_sm->balance_request_mask));
+}
+
+static void request_cell(int cell) {
+    sm_request[cell / 32] |= 1u << (cell % 32);
+}
+#endif
+
+static bool any_fet_on(void);
+static uint32_t us_since_a_fet_was_on(void);
 
 // What the driver stores in the model
 static int16_t stored_cell_mV[120];
@@ -56,7 +95,12 @@ static int16_t stored_die_dC[NUM_MODULES];
 static int dies_stored;
 
 void store_cell_voltage(bms_model_t *model, uint8_t logical_index, int16_t voltage_mV) {
-    (void)model;
+    // Whatever a test is about: a reading is never stored that was taken
+    // while a cell was being bled, or before the cells had settled after it
+    assert_false(any_fet_on());
+    assert_true(us_since_a_fet_was_on() >= 150000);
+
+    model->cell_voltages_mV[logical_index] = voltage_mV;
     stored_cell_mV[logical_index] = voltage_mV;
     cells_stored++;
 }
@@ -89,14 +133,31 @@ static struct {
     bool adc_running;
     uint16_t address_reg;  // register the addresses were written to
 
+    // Balancing, per chip and input (index input - 1): the timer registers,
+    // and what the last BAL_GO made of them
+    uint8_t cb_timer[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE];
+    bool fet_armed[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE];
+    uint32_t fet_off_us[NUM_MODULES][BQ796XX_CELLS_PER_DEVICE];
+    bool cb_refused[NUM_MODULES]; // INVALID_CBCONF
+    bool cb_started[NUM_MODULES];
+    bool fet_seen_on;
+    uint32_t fet_last_seen_on_us;
+
     // Misbehaviour
     int silent_position;   // this chip (and so every chip below it) doesn't answer
     int16_t unmapped_input_mV; // what input 16 reads
     int16_t empty_input_mV;    // what an input without a cell reads
+    bool deaf;             // nothing we send arrives, tones included
+    int lose_bal_go;       // this many BAL_GO writes don't arrive
+    bool no_balance_status; // reads of BAL_STAT go unanswered
 
     // What the driver did
     int wake_tones, sleep_to_active_tones, sleeps, shutdowns, commands;
     int commands_while_not_ready;
+    int bal_go, bal_go_lost, refusals;
+    int most_fets_on_a_chip;
+    bool empty_input_armed;   // a timer set on an input without a cell
+    int fets_on_at_sleep, fets_on_at_shutdown;
 
     // Frames waiting to be received: the echo, then the replies
     uint8_t queue[QUEUE_FRAMES][BQ796XX_MAX_RESPONSE_LEN];
@@ -111,6 +172,120 @@ static void chain_reset_chips(void) {
     chain.top_position = -1;
     chain.adc_running = false;
     chain.asleep = false;
+    memset(chain.cb_timer, 0, sizeof(chain.cb_timer));
+    memset(chain.fet_armed, 0, sizeof(chain.fet_armed));
+    memset(chain.cb_refused, 0, sizeof(chain.cb_refused));
+    memset(chain.cb_started, 0, sizeof(chain.cb_started));
+}
+
+// Whether the profile has a cell on a chip's input
+static bool input_has_cell(int position, int input) {
+    uint32_t presence[] = CELL_PRESENCE_MASK;
+    int physical_index = bq796xx_physical_index(position, input);
+    return physical_index >= 0 && bmb3y_logical_index(presence, physical_index) >= 0;
+}
+
+// A balancing FET is on from the BAL_GO that armed it until its timer runs
+// out, asleep or not, as long as the chip is powered
+static bool fet_on(int position, int input) {
+    return chain.awake && input >= 1 && input <= BQ796XX_CELLS_PER_DEVICE &&
+        chain.fet_armed[position][input - 1] &&
+        (int32_t)(chain.fet_off_us[position][input - 1] - now_us) > 0;
+}
+
+static int fets_on_chip(int position) {
+    int count = 0;
+    for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+        count += fet_on(position, input);
+    }
+    return count;
+}
+
+static int fets_on(void) {
+    int count = 0;
+    for(int p=0; p<NUM_MODULES; p++) {
+        count += fets_on_chip(p);
+    }
+    return count;
+}
+
+static bool any_fet_on(void) {
+    return fets_on() > 0;
+}
+
+// Called whenever something happens, to keep track of when FETs were on
+static void chain_watch(void) {
+    if(any_fet_on()) {
+        chain.fet_seen_on = true;
+        chain.fet_last_seen_on_us = now_us;
+    }
+}
+
+static uint32_t us_since_a_fet_was_on(void) {
+    return chain.fet_seen_on ? now_us - chain.fet_last_seen_on_us : UINT32_MAX;
+}
+
+static uint32_t cb_timer_us(uint8_t code) {
+    switch(code) {
+        case BQ796XX_CB_TIME_10S: return 10000000;
+        case BQ796XX_CB_TIME_30S: return 30000000;
+        case BQ796XX_CB_TIME_60S: return 60000000;
+        case BQ796XX_CB_TIME_300S: return 300000000;
+        default:
+            fail_msg("balance timer code 0x%02x: longer than this driver should use", code);
+            return 0;
+    }
+}
+
+// BAL_GO: the chip takes its timer registers as they are now. In manual
+// control (and with NO_ADJ_CB set, as these chips have it) it refuses more
+// than eight armed inputs, and two next to each other.
+static void chip_balance_go(int position, uint8_t control) {
+    assert_int_equal(control, BQ796XX_BAL_CTRL2_BAL_GO);
+    chain_watch();
+
+    int armed = 0;
+    bool neighbours = false;
+    for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+        if(chain.cb_timer[position][input - 1] == 0) {
+            continue;
+        }
+        armed++;
+        neighbours = neighbours || (input > 1 && chain.cb_timer[position][input - 2] != 0);
+        if(!input_has_cell(position, input)) {
+            chain.empty_input_armed = true;
+        }
+    }
+    chain.cb_refused[position] = armed > BQ796XX_CB_MAX_INPUTS || neighbours;
+    if(chain.cb_refused[position]) {
+        chain.refusals++;
+        armed = 0;
+    }
+    chain.cb_started[position] = armed > 0;
+    for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+        uint8_t code = chain.cb_timer[position][input - 1];
+        chain.fet_armed[position][input - 1] = armed > 0 && code != 0;
+        if(chain.fet_armed[position][input - 1]) {
+            chain.fet_off_us[position][input - 1] = now_us + cb_timer_us(code);
+        }
+    }
+    if(armed > chain.most_fets_on_a_chip) {
+        chain.most_fets_on_a_chip = armed;
+    }
+    chain_watch();
+}
+
+static uint8_t chip_balance_status(int position) {
+    uint8_t status = 0;
+    if(chain.cb_refused[position]) {
+        status |= BQ796XX_BAL_STAT_INVALID_CBCONF;
+    }
+    if(fets_on_chip(position) > 0) {
+        status |= BQ796XX_BAL_STAT_CB_RUN;
+    } else if(chain.cb_started[position]) {
+        status |= BQ796XX_BAL_STAT_CB_DONE;
+    }
+    return status;
 }
 
 static void chain_power_on(void) {
@@ -142,6 +317,20 @@ static int cell_mV(int position, int input) {
     return 3300 + 10 * position + input;
 }
 
+// And as the chip measures it: a cell being bled reads low, through the
+// resistance of its sense wires, and its neighbours high
+#define BLEED_SAG_mV 40
+static int measured_cell_mV(int position, int input) {
+    int mV = cell_mV(position, input);
+    if(fet_on(position, input)) {
+        mV -= BLEED_SAG_mV;
+    }
+    if(fet_on(position, input - 1) || fet_on(position, input + 1)) {
+        mV += BLEED_SAG_mV / 2;
+    }
+    return mV;
+}
+
 #define TSREF_RAW 0x7311
 #define DIE_RAW 1260 // 31.5C
 
@@ -159,7 +348,7 @@ static uint8_t chip_register(int position, uint16_t reg) {
         } else if(physical_index < 0) {
             raw = mV_to_vcell(chain.unmapped_input_mV);
         } else if(bmb3y_logical_index(presence, physical_index) >= 0) {
-            raw = mV_to_vcell(cell_mV(position, input));
+            raw = mV_to_vcell(measured_cell_mV(position, input));
         } else {
             raw = mV_to_vcell(chain.empty_input_mV);
         }
@@ -184,6 +373,12 @@ static uint8_t chip_register(int position, uint16_t reg) {
     if(reg == BQ796XX_REG_DIR0_ADDR || reg == BQ796XX_REG_DIR1_ADDR) {
         return chain.address[position];
     }
+    if(reg == BQ796XX_REG_BAL_STAT) {
+        return chip_balance_status(position);
+    }
+    if(reg >= BQ796XX_REG_CB_CELL16_CTRL && reg <= BQ796XX_REG_CB_CELL1_CTRL) {
+        return chain.cb_timer[position][BQ796XX_REG_CB_CELL1_CTRL - reg];
+    }
     return 0;
 }
 
@@ -195,6 +390,10 @@ static void chain_command(const uint8_t *frame, size_t len) {
     bq796xx_command_t cmd;
     assert_int_equal(bq796xx_parse_command(frame, len, &cmd), len);
     chain.commands++;
+    chain_watch();
+    if(chain.deaf) {
+        return;
+    }
     if(!chain_listening()) {
         chain.commands_while_not_ready++;
         return;
@@ -217,6 +416,32 @@ static void chain_command(const uint8_t *frame, size_t len) {
     }
 
     if(is_write) {
+        // The balancing registers: a write to one chip, or the same to all
+        bool lost_bal_go = false;
+        for(int i=0; i<cmd.len; i++) {
+            uint16_t reg = (uint16_t)(cmd.reg + i);
+            bool is_timer = reg >= BQ796XX_REG_CB_CELL16_CTRL && reg <= BQ796XX_REG_CB_CELL1_CTRL;
+            bool is_go = reg == BQ796XX_REG_BAL_CTRL2 && (cmd.data[i] & BQ796XX_BAL_CTRL2_BAL_GO);
+            if(is_go) {
+                chain.bal_go++;
+                if(chain.lose_bal_go > 0) {
+                    chain.lose_bal_go--;
+                    chain.bal_go_lost++;
+                    lost_bal_go = true;
+                }
+            }
+            for(int p=0; p<NUM_MODULES && (is_timer || is_go) && !lost_bal_go; p++) {
+                if(cmd.type == BQ796XX_REQ_SINGLE_WRITE && !(chain.addressed[p] && chain.address[p] == cmd.dev)) {
+                    continue;
+                }
+                if(is_timer) {
+                    chain.cb_timer[p][BQ796XX_REG_CB_CELL1_CTRL - reg] = cmd.data[i];
+                } else {
+                    chip_balance_go(p, cmd.data[i]);
+                }
+            }
+        }
+
         if(cmd.reg == BQ796XX_REG_CONTROL1 && cmd.type == BQ796XX_REQ_BROADCAST_WRITE) {
             uint8_t value = cmd.data[0];
             chain.reverse = value & BQ796XX_CONTROL1_DIR_SEL;
@@ -224,11 +449,14 @@ static void chain_command(const uint8_t *frame, size_t len) {
                 chain.next_to_address = 0;
             }
             if(value & BQ796XX_CONTROL1_GOTO_SLEEP) {
+                // Balancing carries on in SLEEP
+                chain.fets_on_at_sleep += fets_on();
                 chain.asleep = true;
                 chain.adc_running = false;
                 chain.sleeps++;
             }
             if(value & BQ796XX_CONTROL1_GOTO_SHUTDOWN) {
+                chain.fets_on_at_shutdown += fets_on();
                 chain.awake = false;
                 chain.shutdowns++;
             }
@@ -258,6 +486,9 @@ static void chain_command(const uint8_t *frame, size_t len) {
     if(cmd.type != BQ796XX_REQ_STACK_READ || chain.top_position < 0) {
         return;
     }
+    if(cmd.reg == BQ796XX_REG_BAL_STAT && chain.no_balance_status) {
+        return;
+    }
     size_t count = (size_t)cmd.data[0] + 1;
     for(int p=chain.top_position; p>=0; p--) {
         if(p == chain.silent_position || !chain.addressed[p]) {
@@ -280,7 +511,12 @@ static void chain_command(const uint8_t *frame, size_t len) {
 
 void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
     assert_true(positive);
-    if(couplets == BQ796XX_TONE_WAKE) {
+    chain_watch();
+    if(chain.deaf) {
+        if(couplets == BQ796XX_TONE_WAKE) {
+            chain.wake_tones++;
+        }
+    } else if(couplets == BQ796XX_TONE_WAKE) {
         // A wake tone resets every chip; the last hears it after 10ms a chip
         chain.wake_tones++;
         chain.awake = true;
@@ -327,14 +563,26 @@ bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len) {
 
 // --- The tests ---
 
-bms_model_t model;
-
 static void tick(void) {
     stored_timestep++;
     stored_millis += TIMESTEP_PERIOD_MS;
     stored_millis64 += TIMESTEP_PERIOD_MS;
     now_us += TIMESTEP_PERIOD_MS * 1000;
+    chain_watch();
+
+    // What the rest of the BMS makes of the stored cell voltages
+    if(cells_stored > 0) {
+        model.cell_voltage_min_mV = INT16_MAX;
+        model.cell_voltage_max_mV = INT16_MIN;
+        for(int cell=0; cell<NUM_CELLS; cell++) {
+            int16_t mV = model.cell_voltages_mV[cell];
+            model.cell_voltage_min_mV = mV < model.cell_voltage_min_mV ? mV : model.cell_voltage_min_mV;
+            model.cell_voltage_max_mV = mV > model.cell_voltage_max_mV ? mV : model.cell_voltage_max_mV;
+        }
+    }
+
     bq796xx_tick(&model);
+    chain_watch();
 }
 
 static void ticks(int count) {
@@ -361,9 +609,40 @@ static int setup(void **state) {
     chain_power_on();
     bq796xx_auto = true;
     bq796xx_link_reset();
+    bq796xx_balancing_enable(&model, true);
     cells_stored = thermistors_stored = dies_stored = 0;
     memset(stored_cell_mV, 0, sizeof(stored_cell_mV));
+#ifndef BQ796XX_TEST_REAL_BALANCING
+    memset(sm_request, 0, sizeof(sm_request));
+    sm_pause_after = 0;
+    sm_cycles_since_pause = 0;
+    sm_ticks = 0;
+#endif
     return 0;
+}
+
+// The cell number of a chip's input in the profile, or -1
+static int cell_of_input(int position, int input) {
+    uint32_t presence[] = CELL_PRESENCE_MASK;
+    int physical_index = bq796xx_physical_index(position, input);
+    return physical_index < 0 ? -1 : bmb3y_logical_index(presence, physical_index);
+}
+
+// What every test that balances must leave behind: the chips never refused
+// what they were asked, never had a FET on where the profile has no cell,
+// and none had more on than it allows
+static void assert_chip_rules_kept(void) {
+    assert_int_equal(chain.refusals, 0);
+    assert_false(chain.empty_input_armed);
+    assert_true(chain.most_fets_on_a_chip <= BQ796XX_CB_MAX_INPUTS);
+    for(int p=0; p<NUM_MODULES; p++) {
+        for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+            if(fet_on(p, input)) {
+                assert_true(cell_of_input(p, input) >= 0);
+                assert_false(fet_on(p, input + 1));
+            }
+        }
+    }
 }
 
 static bool link_is(const char *name) {
@@ -584,6 +863,502 @@ static void test_switched_off_it_leaves_the_link_alone(void **state) {
     assert_int_equal(chain.commands, 0);
 }
 
+// --- Balancing ---
+
+static void test_nothing_balances_unasked(void **state) {
+    (void)state;
+    bring_up();
+    ticks(5 * CYCLE);
+    assert_int_equal(chain.bal_go, 0);
+    assert_false(chain.fet_seen_on);
+    assert_false(model.balancing_active);
+}
+
+#ifndef BQ796XX_TEST_REAL_BALANCING
+
+// The first and last cells, and one in between that is not next to either
+static void request_three_cells(int cells[3]) {
+    cells[0] = 0;
+    cells[1] = NUM_CELLS / 2;
+    cells[2] = NUM_CELLS - 1;
+    for(int i=0; i<3; i++) {
+        request_cell(cells[i]);
+    }
+}
+
+static bool cell_is_one_of(int cell, const int cells[3]) {
+    return cell >= 0 && (cell == cells[0] || cell == cells[1] || cell == cells[2]);
+}
+
+// Balancing running on the three cells, and the cycle that started it over
+static void start_balancing_three_cells(int cells[3]) {
+    bring_up();
+    request_three_cells(cells);
+    ticks(CYCLE);
+    assert_int_equal(fets_on(), 3);
+}
+
+static void test_balances_the_cells_asked_for(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // Exactly those cells' inputs, on the chips that have them
+    int true_mV[3] = {0, 0, 0};
+    for(int p=0; p<NUM_MODULES; p++) {
+        uint16_t armed = 0;
+        for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+            int cell = cell_of_input(p, input);
+            assert_int_equal(fet_on(p, input), cell_is_one_of(cell, cells));
+            if(fet_on(p, input)) {
+                armed |= (uint16_t)(1u << (input - 1));
+                for(int i=0; i<3; i++) {
+                    if(cell == cells[i]) {
+                        true_mV[i] = cell_mV(p, input);
+                    }
+                }
+            }
+        }
+        assert_int_equal(bq796xx_balancing_inputs(p), armed);
+    }
+
+    // While it lasts the readings are skewed: none is stored, the raw ones
+    // show it, and the supervisor is told
+    ticks(CYCLE);
+    int stored = cells_stored;
+    millis_t stored_millis_before = model.cell_voltages_millis;
+    int bal_go = chain.bal_go;
+    ticks(3 * CYCLE);
+    assert_true(model.balancing_active);
+    assert_int_equal(cells_stored, stored);
+    assert_int_equal(model.cell_voltages_millis, stored_millis_before);
+    for(int i=0; i<3; i++) {
+        assert_true(model.raw_cell_voltages_mV[cells[i]] < true_mV[i] - BLEED_SAG_mV / 2);
+        assert_int_in_range(stored_cell_mV[cells[i]], true_mV[i] - 1, true_mV[i] + 1);
+    }
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+
+    // The timers are started again every cycle, so every FET always has
+    // most of its ten seconds left
+    assert_int_equal(chain.bal_go - bal_go, 3);
+    for(int p=0; p<NUM_MODULES; p++) {
+        for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+            if(fet_on(p, input)) {
+                assert_true(chain.fet_off_us[p][input - 1] - now_us > 8000000);
+            }
+        }
+    }
+    assert_int_equal(fets_on(), 3);
+
+    // No longer asked for: off within a cycle, and the next cycle's readings
+    // are stored again, undisturbed
+    memset(sm_request, 0, sizeof(sm_request));
+    ticks(CYCLE);
+    assert_int_equal(fets_on(), 0);
+    ticks(CYCLE);
+    assert_false(model.balancing_active);
+    assert_true(cells_stored > stored);
+    for(int i=0; i<3; i++) {
+        assert_int_in_range(stored_cell_mV[cells[i]], true_mV[i] - 1, true_mV[i] + 1);
+    }
+    assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
+
+    // And nothing more is sent about balancing once the chips confirm it
+    bal_go = chain.bal_go;
+    ticks(3 * CYCLE);
+    assert_int_equal(chain.bal_go, bal_go);
+    assert_chip_rules_kept();
+}
+
+static void test_a_pause_gives_readings_that_are_stored(void **state) {
+    (void)state;
+    int cells[3];
+    // Four cycles of balancing, then one without, as the state machine does
+    sm_pause_after = 4;
+    start_balancing_three_cells(cells);
+
+    // Every pause yields one stored set of readings (store_cell_voltage
+    // checks they were taken with the FETs off and the cells settled), and
+    // the pause cycle is cut short
+    int stored = cells_stored;
+    int sets = 0, ticks_at_last_set = 0, ticks_between_sets = 0;
+    int ticks_with_fets_on = 0;
+    millis_t oldest = 0;
+    const int total_ticks = 20 * CYCLE;
+    for(int i=0; i<total_ticks; i++) {
+        tick();
+        ticks_with_fets_on += any_fet_on();
+        if(cells_stored != stored) {
+            assert_int_equal(cells_stored - stored, NUM_CELLS);
+            stored = cells_stored;
+            if(sets++ > 0) {
+                ticks_between_sets = i - ticks_at_last_set;
+                assert_true(ticks_between_sets < 5 * CYCLE - CYCLE / 2);
+            }
+            ticks_at_last_set = i;
+        }
+        millis_t age = millis() - model.cell_voltages_millis;
+        oldest = age > oldest ? age : oldest;
+    }
+    assert_true(sets >= 4);
+    // Well inside what the BMS and the supervisor allow between readings
+    assert_true(oldest < CELL_VOLTAGE_STALE_THRESHOLD_MS / 2);
+    // And the cells are bled most of the time
+    assert_true(ticks_with_fets_on > total_ticks * 9 / 10);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+    assert_chip_rules_kept();
+}
+
+static void test_asked_for_every_cell_it_keeps_to_the_chips_rules(void **state) {
+    (void)state;
+    bring_up();
+    // More than the state machine would ever ask: every cell, and cells
+    // that don't exist
+    memset(sm_request, 0xFF, sizeof(sm_request));
+    ticks(3 * CYCLE);
+
+    // Every chip balances what it can: every other input that has a cell
+    for(int p=0; p<NUM_MODULES; p++) {
+        int cells_on_chip = 0;
+        for(int input=1; input<=BQ796XX_MAPPED_INPUTS; input++) {
+            cells_on_chip += cell_of_input(p, input) >= 0;
+        }
+        if(cells_on_chip > 0) {
+            assert_true(fets_on_chip(p) >= (cells_on_chip + 1) / 2 - 1);
+            assert_true(fets_on_chip(p) <= BQ796XX_CB_MAX_INPUTS);
+        } else {
+            assert_int_equal(fets_on_chip(p), 0);
+        }
+        // Input 16 has no place in the cell map
+        assert_false(fet_on(p, BQ796XX_CELLS_PER_DEVICE));
+        assert_int_equal(chain.cb_timer[p][BQ796XX_CELLS_PER_DEVICE - 1], 0);
+    }
+    assert_chip_rules_kept();
+}
+
+static void test_no_balancing_on_a_pack_that_is_not_the_profiles(void **state) {
+    (void)state;
+    uint32_t presence[] = CELL_PRESENCE_MASK;
+    bool profile_has_empty_inputs = false;
+    for(int i=0; i<NUM_MODULES * CELL_MAP_CELLS_PER_MODULE; i++) {
+        profile_has_empty_inputs |= bmb3y_logical_index(presence, i) < 0;
+    }
+    if(!profile_has_empty_inputs) {
+        skip();
+    }
+
+    // Cells where the profile has none: the cell numbers can't be trusted
+    chain.empty_input_mV = 3300;
+    bring_up();
+    assert_true(model.bmb_diag.presence_mismatch);
+    memset(sm_request, 0xFF, sizeof(sm_request));
+    ticks(3 * CYCLE);
+    assert_int_equal(chain.bal_go, 0);
+    assert_false(chain.fet_seen_on);
+}
+
+static void test_balancing_is_off_before_the_chips_sleep(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // Slow mode, with a state machine that goes on asking (the real one
+    // doesn't): nothing is armed any more, and the chips are only sent to
+    // sleep with every FET off
+    model.system_sm.state = SYSTEM_STATE_INACTIVE;
+    model.contactor_sm.state = CONTACTORS_STATE_OPEN;
+    bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_WARNING;
+    ticks(CYCLE);
+    assert_true(model.cell_voltage_slow_mode);
+    assert_true(chain.sleeps >= 1);
+    assert_true(chain.asleep);
+    assert_int_equal(fets_on(), 0);
+
+    int stored = cells_stored;
+    for(int i=0; i<2 * SLOW_CYCLE; i++) {
+        tick();
+        assert_int_equal(fets_on(), 0);
+    }
+    assert_int_equal(chain.fets_on_at_sleep, 0);
+    assert_int_equal(chain.sleeps, 3);
+    // The slow readings are stored: nothing skews them
+    assert_int_equal(cells_stored - stored, 2 * NUM_CELLS);
+    assert_false(model.balancing_active);
+    assert_chip_rules_kept();
+}
+
+static void test_a_stop_the_chips_did_not_confirm_is_sent_again_before_sleep(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // The stop's BAL_GO is lost on the way, and the chips don't answer the
+    // status read that would show it
+    chain.lose_bal_go = 1;
+    chain.no_balance_status = true;
+    model.system_sm.state = SYSTEM_STATE_INACTIVE;
+    model.contactor_sm.state = CONTACTORS_STATE_OPEN;
+    bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_WARNING;
+    ticks(CYCLE);
+    assert_int_equal(chain.bal_go_lost, 1);
+    assert_true(chain.asleep);
+    assert_int_equal(chain.fets_on_at_sleep, 0);
+    assert_int_equal(fets_on(), 0);
+}
+
+static void test_balancing_is_off_before_the_chips_shut_down(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    bms_event_slots[ERR_CELL_VOLTAGE_VERY_LOW].level = LEVEL_FATAL;
+    ticks(CYCLE);
+    assert_int_equal(chain.shutdowns, 1);
+    assert_int_equal(chain.fets_on_at_shutdown, 0);
+    assert_int_equal(fets_on(), 0);
+    assert_false(model.balancing_active);
+
+    // Back from it, the state machine's requests are honoured again
+    bms_event_slots[ERR_CELL_VOLTAGE_VERY_LOW].level = LEVEL_NONE;
+    ticks(5 * CYCLE);
+    assert_true(link_is("up"));
+    assert_int_equal(fets_on(), 3);
+    assert_chip_rules_kept();
+}
+
+static void test_a_lost_stop_is_sent_again(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // The frame that makes the chips take the zeroed timers doesn't arrive.
+    // Their status shows them still balancing, and the stop goes out again
+    // in the same cycle rather than being left to the timers.
+    memset(sm_request, 0, sizeof(sm_request));
+    chain.lose_bal_go = 1;
+    ticks(CYCLE);
+    assert_int_equal(chain.bal_go_lost, 1);
+    assert_int_equal(fets_on(), 0);
+    ticks(2 * CYCLE);
+    assert_false(model.balancing_active);
+    assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
+}
+
+static void test_a_chip_that_stops_answering_stops_the_balancing(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // The chips still hear us, but a cycle's reads fail: nothing stays armed
+    // on readings we don't have, well before the chain is started afresh
+    chain.silent_position = 2;
+    ticks(CYCLE);
+    assert_int_equal(chain.wake_tones, 1);
+    assert_int_equal(fets_on(), 0);
+
+    // Once the chain reads again, balancing picks up
+    chain.silent_position = -1;
+    ticks(6 * CYCLE);
+    assert_true(link_is("up"));
+    assert_int_equal(fets_on(), 3);
+    assert_chip_rules_kept();
+}
+
+static void test_a_chain_out_of_reach_stops_on_its_own_timers(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // Nothing we send arrives any more (a broken wire): our stop doesn't
+    // either, so only the chips' own timers end it, ten seconds after the
+    // last time they were started
+    chain.deaf = true;
+    int stored = cells_stored;
+    ticks(5 * CYCLE);
+    assert_int_equal(fets_on(), 3);
+    ticks(10000 / TIMESTEP_PERIOD_MS - 5 * CYCLE + 2);
+    assert_int_equal(fets_on(), 0);
+    // Meanwhile the driver has been trying to start the chain again, and
+    // has stored nothing
+    assert_false(link_is("up"));
+    assert_true(chain.wake_tones >= 3);
+    assert_int_equal(cells_stored, stored);
+    assert_false(model.balancing_active);
+
+    // Wire mended: read, then balanced, again
+    chain.deaf = false;
+    ticks(6 * CYCLE);
+    assert_true(link_is("up"));
+    assert_true(cells_stored > stored);
+    assert_int_equal(fets_on(), 3);
+    assert_chip_rules_kept();
+}
+
+static void test_a_controller_that_stops_leaves_it_to_the_timers(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // The controller hangs or loses power: no more ticks at all. The last
+    // start was at most a cycle ago.
+    now_us += 8000000;
+    assert_int_equal(fets_on(), 3);
+    now_us += 2000000;
+    assert_int_equal(fets_on(), 0);
+}
+
+static void test_the_console_can_switch_balancing_off(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+    model.balancing_sm.state = BALANCING_STATE_ACTIVE;
+    model.balancing_sm.balance_time_remaining[cells[0]] = 100;
+
+    // Off: at once, not at the next cycle, and the session is dropped
+    bq796xx_balancing_enable(&model, false);
+    assert_int_equal(fets_on(), 0);
+    assert_false(bq796xx_balancing_enabled());
+    assert_int_equal(model.balancing_sm.state, BALANCING_STATE_IDLE);
+    assert_int_equal(model.balancing_sm.balance_time_remaining[cells[0]], 0);
+
+    // It stays off whatever the state machine would ask, and readings are
+    // stored every cycle again
+    int asked = sm_ticks;
+    ticks(CYCLE);
+    int stored = cells_stored;
+    ticks(4 * CYCLE);
+    assert_int_equal(sm_ticks, asked);
+    assert_int_equal(fets_on(), 0);
+    assert_int_equal(cells_stored - stored, 4 * NUM_CELLS);
+    assert_false(model.balancing_active);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(bq796xx_balancing_inputs(p), 0);
+    }
+
+    // On again
+    bq796xx_balancing_enable(&model, true);
+    ticks(CYCLE);
+    assert_int_equal(fets_on(), 3);
+    assert_chip_rules_kept();
+}
+
+static void test_stopping_the_cycle_by_hand_stops_the_balancing_first(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // What `bq auto 0` does
+    bq796xx_balancing_halt(&model);
+    bq796xx_auto = false;
+    bq796xx_link_reset();
+    assert_int_equal(fets_on(), 0);
+    assert_false(model.balancing_active);
+    int commands = chain.commands;
+    ticks(3 * CYCLE);
+    assert_int_equal(chain.commands, commands);
+}
+
+#else // BQ796XX_TEST_REAL_BALANCING
+
+// The real state machine, on a pack whose cells differ by up to 85mV
+static void test_a_balancing_session_with_the_real_state_machine(void **state) {
+    (void)state;
+    sm_init((sm_t*)&model.balancing_sm, "balancing");
+    model.auto_balancing_period_ms = 1000;
+    model.balancing_periods_per_mV = 5;
+    model.balance_min_offset_mV = 2;
+    model.minimum_balancing_voltage_mV = 3000;
+    model.balancing_start_voltage_mV = 3300;
+    bring_up();
+    ticks(2 * CYCLE);
+    assert_int_equal(model.balancing_sm.state, BALANCING_STATE_ACTIVE);
+
+    uint32_t presence[] = CELL_PRESENCE_MASK;
+    int stored = cells_stored;
+    int sets = 0;
+    int ticks_with_fets_on = 0;
+    millis_t oldest = 0;
+    const int total_ticks = 30 * CYCLE;
+    for(int i=0; i<total_ticks; i++) {
+        tick();
+        ticks_with_fets_on += any_fet_on();
+
+        // Only cells the state machine wants bled are, and never the lowest
+        for(int p=0; p<NUM_MODULES; p++) {
+            for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+                if(!fet_on(p, input)) {
+                    continue;
+                }
+                int cell = bmb3y_logical_index(presence, bq796xx_physical_index(p, input));
+                assert_true(cell >= 0);
+                assert_true(stored_cell_mV[cell] > model.cell_voltage_min_mV + model.balance_min_offset_mV);
+                assert_false(fet_on(p, input + 1));
+            }
+        }
+
+        if(cells_stored != stored) {
+            // (store_cell_voltage has checked the FETs were off, and for how long)
+            assert_int_equal(cells_stored - stored, NUM_CELLS);
+            stored = cells_stored;
+            sets++;
+        }
+        millis_t age = millis() - model.cell_voltages_millis;
+        oldest = age > oldest ? age : oldest;
+    }
+    // A pause for readings every fifth cycle, bleeding the rest of the time
+    assert_true(sets >= 5);
+    assert_true(oldest < CELL_VOLTAGE_STALE_THRESHOLD_MS / 2);
+    assert_true(ticks_with_fets_on > total_ticks * 3 / 4);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+    // What was stored is the pack as it is, not as it reads while bleeding
+    for(int p=0; p<NUM_MODULES; p++) {
+        for(int input=1; input<=BQ796XX_MAPPED_INPUTS; input++) {
+            int cell = bmb3y_logical_index(presence, bq796xx_physical_index(p, input));
+            if(cell >= 0) {
+                assert_int_in_range(stored_cell_mV[cell], cell_mV(p, input) - 1, cell_mV(p, input) + 1);
+            }
+        }
+    }
+    assert_chip_rules_kept();
+
+    // Balancing switched off in the settings: the session ends, the chips stop
+    model.auto_balancing_period_ms = 0;
+    ticks(2 * CYCLE);
+    assert_int_equal(model.balancing_sm.state, BALANCING_STATE_IDLE);
+    assert_int_equal(fets_on(), 0);
+    stored = cells_stored;
+    ticks(3 * CYCLE);
+    assert_int_equal(cells_stored - stored, 3 * NUM_CELLS);
+    assert_false(model.balancing_active);
+}
+
+// In slow mode the real state machine asks for nothing, and the chips sleep
+static void test_the_real_state_machine_stops_for_slow_mode(void **state) {
+    (void)state;
+    sm_init((sm_t*)&model.balancing_sm, "balancing");
+    model.auto_balancing_period_ms = 1000;
+    model.balancing_periods_per_mV = 5;
+    model.balance_min_offset_mV = 2;
+    model.minimum_balancing_voltage_mV = 3000;
+    model.balancing_start_voltage_mV = 3300;
+    bring_up();
+    ticks(2 * CYCLE);
+    assert_true(any_fet_on());
+
+    model.system_sm.state = SYSTEM_STATE_INACTIVE;
+    model.contactor_sm.state = CONTACTORS_STATE_OPEN;
+    bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_WARNING;
+    ticks(CYCLE + 2 * SLOW_CYCLE);
+    assert_true(model.cell_voltage_slow_mode);
+    assert_int_equal(model.balancing_sm.state, BALANCING_STATE_IDLE);
+    assert_true(chain.asleep);
+    assert_int_equal(chain.fets_on_at_sleep, 0);
+    assert_int_equal(fets_on(), 0);
+    assert_chip_rules_kept();
+}
+
+#endif
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup(test_wakes_addresses_and_reads, setup),
@@ -595,6 +1370,25 @@ int main(void) {
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
         cmocka_unit_test_setup(test_very_low_cells_shut_the_chips_down, setup),
         cmocka_unit_test_setup(test_switched_off_it_leaves_the_link_alone, setup),
+        cmocka_unit_test_setup(test_nothing_balances_unasked, setup),
+#ifndef BQ796XX_TEST_REAL_BALANCING
+        cmocka_unit_test_setup(test_balances_the_cells_asked_for, setup),
+        cmocka_unit_test_setup(test_a_pause_gives_readings_that_are_stored, setup),
+        cmocka_unit_test_setup(test_asked_for_every_cell_it_keeps_to_the_chips_rules, setup),
+        cmocka_unit_test_setup(test_no_balancing_on_a_pack_that_is_not_the_profiles, setup),
+        cmocka_unit_test_setup(test_balancing_is_off_before_the_chips_sleep, setup),
+        cmocka_unit_test_setup(test_a_stop_the_chips_did_not_confirm_is_sent_again_before_sleep, setup),
+        cmocka_unit_test_setup(test_balancing_is_off_before_the_chips_shut_down, setup),
+        cmocka_unit_test_setup(test_a_lost_stop_is_sent_again, setup),
+        cmocka_unit_test_setup(test_a_chip_that_stops_answering_stops_the_balancing, setup),
+        cmocka_unit_test_setup(test_a_chain_out_of_reach_stops_on_its_own_timers, setup),
+        cmocka_unit_test_setup(test_a_controller_that_stops_leaves_it_to_the_timers, setup),
+        cmocka_unit_test_setup(test_the_console_can_switch_balancing_off, setup),
+        cmocka_unit_test_setup(test_stopping_the_cycle_by_hand_stops_the_balancing_first, setup),
+#else
+        cmocka_unit_test_setup(test_a_balancing_session_with_the_real_state_machine, setup),
+        cmocka_unit_test_setup(test_the_real_state_machine_stops_for_slow_mode, setup),
+#endif
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }
