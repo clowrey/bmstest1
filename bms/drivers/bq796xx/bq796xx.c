@@ -291,7 +291,7 @@ const char *bq796xx_cli(char *args) {
         "bq wake | s2a | tone <couplets> <+|-> | init <devices> [first address=1] | "
         "initr <devices> [first address=1] (from the far end of the chain) | "
         "w <b|s|rev|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
-        "cells [devices] | id [devices] | listen <ms> | cfg [name value] | stat";
+        "cells [devices] | id [devices] | listen <ms> | raw [bytes] | cfg [name value] | stat";
 
     char *words[12];
     int num_words = 0;
@@ -372,6 +372,24 @@ const char *bq796xx_cli(char *args) {
             return "bq listen: 1 to 1000 ms";
         }
         cli_listen((uint32_t)ms);
+        return NULL;
+    } else if(strcmp(cmd, "raw") == 0) {
+        // The symbols as the snooper saw them, 64 per line
+        static uint8_t raw[512];
+        long want = num_words >= 2 ? strtol(words[1], NULL, 0) : 256;
+        if(want < 1 || want > (long)sizeof(raw)) {
+            return "bq raw: 1 to 512 bytes";
+        }
+        size_t n = bq796xx_phy_rx_raw(raw, (size_t)want);
+        for(size_t i=0; i<n; i+=32) {
+            char hex[65];
+            size_t pos = 0;
+            for(size_t j=i; j<n && j<i+32; j++) {
+                pos += (size_t)snprintf(&hex[pos], sizeof(hex) - pos, "%02x", raw[j]);
+            }
+            info_printf("bq raw %03u: %s\n", (unsigned)i, hex);
+        }
+        info_printf("bq raw: %u bytes\n", (unsigned)n);
         return NULL;
     } else if(strcmp(cmd, "cfg") == 0) {
         return cli_config(num_words >= 3 ? words[1] : NULL, num_words >= 3 ? words[2] : NULL);

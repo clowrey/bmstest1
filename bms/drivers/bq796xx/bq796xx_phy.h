@@ -49,6 +49,10 @@ void bq796xx_phy_rx_reset(void);
 // it returns false. The frame is valid until the next call.
 bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len);
 
+// The raw snooper bytes received since the last poll, reset or raw read (two
+// symbols per byte), bypassing the decoder: for looking at the waveform
+size_t bq796xx_phy_rx_raw(uint8_t *out, size_t max_len);
+
 // What the receiver has seen since start-up (for the console)
 typedef struct {
     uint32_t bytes, byte_errors, bad_groups, tone_pulses, frames_ok, frames_bad, fault_marks;
