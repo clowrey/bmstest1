@@ -1,6 +1,9 @@
 #include "bms.h"
 #include "app/monitoring/counters.h"
 #include "drivers/bmb3y/bmb3y.h"
+#ifdef BMS_BMB_BQ796XX
+#include "drivers/bq796xx/bq796xx.h"
+#endif
 #include "drivers/chip/nvm.h"
 #include "drivers/chip/pwm.h"
 #include "drivers/chip/watchdog.h"
@@ -304,7 +307,11 @@ void bms_tick() {
     timings[1] = time_us_32();
 
     //model.cell_voltage_slow_mode = true;
+#ifdef BMS_BMB_BQ796XX
+    bq796xx_tick(&model);
+#else
     bmb3y_tick(&model);
+#endif
 
     timings[2] = time_us_32();
     

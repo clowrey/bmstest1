@@ -281,6 +281,32 @@ static void test_line_responses_without_start_mark(void **state) {
     assert_int_equal(line.frames_bad, 0);
 }
 
+static void test_line_fault_marks_in_response(void **state) {
+    (void)state;
+    // A device with a fault sets the start mark on the response's device and
+    // register address bytes: still one frame
+    bq796xx_line_t line;
+    bq796xx_line_init(&line);
+    uint8_t data[2] = {0x21, 0x10};
+    uint8_t frame[BQ796XX_MAX_RESPONSE_LEN];
+    size_t n = make_response(frame, 8, 0x0500, data, sizeof(data));
+    int frames = 0;
+    for(size_t i=0; i<n; i++) {
+        uint8_t symbols[BQ796XX_SLOTS_PER_BYTE + 1];
+        size_t count = bq796xx_line_encode(frame[i], i >= 1 && i <= 3, symbols);
+        for(size_t j=0; j<count; j++) {
+            if(bq796xx_line_feed(&line, symbols[j]) == BQ796XX_LINE_FRAME) {
+                frames++;
+            }
+        }
+    }
+    assert_int_equal(frames, 1);
+    assert_int_equal(line.frame_ready_len, n);
+    assert_memory_equal(line.frame, frame, n);
+    assert_int_equal(line.fault_marks, 3);
+    assert_int_equal(line.frames_bad, 0);
+}
+
 static void test_line_resyncs_after_joining_mid_frame(void **state) {
     (void)state;
     bq796xx_line_t line;
@@ -350,6 +376,7 @@ int main(void) {
         cmocka_unit_test(test_line_counts_tone_pulses),
         cmocka_unit_test(test_line_encode_matches_capture),
         cmocka_unit_test(test_line_responses_without_start_mark),
+        cmocka_unit_test(test_line_fault_marks_in_response),
         cmocka_unit_test(test_line_resyncs_after_joining_mid_frame),
         cmocka_unit_test(test_line_rejects_other_traffic),
     };

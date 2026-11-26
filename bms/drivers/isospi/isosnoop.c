@@ -2,6 +2,7 @@
 #include "isosnoop.pio.h"
 
 #include "config/allocations.h"
+#include "drivers/isospi/isospi_polarity.h"
 #include "sys/logging/logging.h"
 
 #include "hardware/dma.h"
@@ -16,7 +17,13 @@
 static int dma_channel_rx;
 dma_channel_hw_t *dma_chan;
 
-#define ISOSNOOP_BUFFER_BITS 10 // 2**n byte buffer
+// 2**n byte buffer. The BQ796xx driver receives through the snooper: eight
+// devices answering a cell read is 2.2KB of symbols.
+#ifdef BMS_BMB_BQ796XX
+#define ISOSNOOP_BUFFER_BITS 13
+#else
+#define ISOSNOOP_BUFFER_BITS 10
+#endif
 
 char read_buffer[1<<ISOSNOOP_BUFFER_BITS] __attribute__((aligned(1<<ISOSNOOP_BUFFER_BITS)));
 uint32_t last_write_addr;
@@ -165,4 +172,18 @@ void isosnoop_print_buffer() {
 
 void isosnoop_flush() {
     last_write_addr = dma_chan->write_addr;
+}
+
+size_t isosnoop_read(uint8_t *out, size_t max_len) {
+    uint32_t write_addr = dma_chan->write_addr;
+    size_t len = 0;
+
+    while(last_write_addr != write_addr && len < max_len) {
+        out[len++] = (uint8_t)isospi_rx_polarity(*((uint8_t *)last_write_addr));
+        // Increment last_write_addr, wrapping within the (aligned) buffer
+        last_write_addr =
+            (last_write_addr & ~((1<<ISOSNOOP_BUFFER_BITS)-1))
+            | ((last_write_addr + 1) & ((1<<ISOSNOOP_BUFFER_BITS)-1));
+    }
+    return len;
 }

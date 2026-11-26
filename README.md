@@ -190,6 +190,7 @@ meaning its PCB revision and any modifications, with `BMS_BOARD` (see
 | Option | Default | Use |
 |---|---|---|
 | `BMS_ISOSNOOP` | OFF | Bench debugging: a passive isoSPI listener that dumps the raw bus symbols when a BMB CRC fails. Uses all of one PIO, a DMA channel and GPIO30. |
+| `BMS_BMB_DRIVER` | `bmb3y` | Which BMBs the pack has. `bq796xx` is for packs with TI BQ796xx chips on their daisy chain (same connector); for now it only offers the `bq` console commands for bringing the link up, and reads no cells. |
 | `ISOSPI_INVERT` | OFF | For a pack whose isoSPI pair reaches the board the other way round: flips the pulse polarity on send and receive. Build the supervisor with it too. |
 | `ISOSPI_LISTEN_ONLY` | OFF | Debugging: the BMS never transmits on isoSPI, so the board can sit on a chain another master (a stock BMS) drives while the supervisor listens. The BMS reads no cells in this build. |
 | `SUPERVISOR_SNOOP_DUMP` (supervisor build) | OFF | Debugging: USB command `d` records up to 3 s or 64 KB of raw snooped symbols and prints them as hex. |

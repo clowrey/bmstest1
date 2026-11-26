@@ -5,6 +5,9 @@
 #include "app/model.h"
 #include "app/state_machines/system.h"
 #include "drivers/bmb3y/bmb3y.h"
+#ifdef BMS_BMB_BQ796XX
+#include "drivers/bq796xx/bq796xx.h"
+#endif
 #include "drivers/chip/nvm.h"
 #include "drivers/sensors/internal_adc.h"
 #include "drivers/sensors/ads1115.h"
@@ -247,6 +250,11 @@ static const char *cmd_version(char *args) {
     return NULL;
 }
 
+#ifdef BMS_BMB_BQ796XX
+static const char *cmd_bq(char *args) {
+    return bq796xx_cli(args);
+}
+#else
 static const char *cmd_cells_raw(char *args) {
     (void)args;
     bmb3y_print_physical_cells();
@@ -258,6 +266,7 @@ static const char *cmd_temps(char *args) {
     bmb3y_print_temperatures(&model);
     return NULL;
 }
+#endif
 
 static const char *cmd_supervisor(char *args) {
     (void)args;
@@ -401,8 +410,12 @@ static const cli_command_t commands[] = {
     {"adc", NULL, cmd_adc, "internal ADC readings"},
     {"ads", NULL, cmd_ads, "ADS1115 readings, scan rate and errors"},
     {"ina", NULL, cmd_ina, "INA228/INA237/INA238 current, charge, temperatures and sampling stats"},
+#ifdef BMS_BMB_BQ796XX
+    {"bq", "<subcommand>", cmd_bq, "BQ796xx daisy chain bring-up (bq alone lists the subcommands)"},
+#else
     {"cells_raw", NULL, cmd_cells_raw, "last reading of every BMB channel (* = in the cell map)"},
     {"temps", NULL, cmd_temps, "every BMB thermistor channel (#n = in the profile) and die temperature"},
+#endif
     {"supervisor", NULL, cmd_supervisor, "supervisor state, reasons and the cell map it enforces"},
 };
 #define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))

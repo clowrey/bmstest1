@@ -1,0 +1,212 @@
+#include "bq796xx_phy.h"
+#include "bq796xx_frame.h"
+#include "bq796xx_tx.pio.h"
+
+#include "config/allocations.h"
+#include "drivers/isospi/isosnoop.h"
+#include "drivers/isospi/isospi_polarity.h"
+
+#include "hardware/clocks.h"
+#include "hardware/dma.h"
+#include "hardware/pio.h"
+#include "pico/stdlib.h"
+
+#include <string.h>
+
+#define TX_PIO ISOSPI_MASTER_PIO
+#define TX_SM 0
+
+// Pin codes: bit 0 is the driver enable, bit 1 the driver data. Which data
+// level is the positive pulse was found on the bench: with the driver data
+// low first, our own receiver reads a bit the way it reads a one from a
+// stock BMS on the same connector (and so decodes its own frames).
+#define CODE_IDLE 0x0u
+#define CODE_DATA_LOW 0x1u
+#define CODE_DATA_HIGH 0x3u
+
+#define SLOTS_PER_WORD 16
+// The longest transmission is a WAKE tone: 90 couplets at 44 slots
+#define MAX_SLOTS (100 * 64)
+#define MAX_WORDS (MAX_SLOTS / SLOTS_PER_WORD + 2)
+
+bq796xx_phy_config_t bq796xx_phy_config = {
+    .slot_ns_x16 = 4000,
+    .byte_pitch_slots = 44,
+    .tone_half_slots = 4,
+    .tone_pitch_slots = 44,
+    .tx_inverted = ISOSPI_INVERT,
+    .rx_inverted = false, // isosnoop_read already applies ISOSPI_INVERT
+};
+
+static uint32_t words[MAX_WORDS];
+static size_t num_slots;
+static int tx_dma = -1;
+
+static bq796xx_line_t line;
+// The second symbol of a snooper byte, when the first completed a frame
+static bool have_held_symbol;
+static uint8_t held_symbol;
+
+void bq796xx_phy_update_timing(void) {
+    float slot_ns = (float)bq796xx_phy_config.slot_ns_x16 / 16.0f;
+    float clkdiv = (float)clock_get_hz(clk_sys) * slot_ns / 1e9f;
+    pio_sm_set_clkdiv(TX_PIO, TX_SM, clkdiv);
+}
+
+void bq796xx_phy_setup(unsigned int tx_pin_base, unsigned int rx_pin_base,
+                       unsigned int snoop_sampling_pin, unsigned int snoop_timer_disable_pin) {
+    float slot_ns = (float)bq796xx_phy_config.slot_ns_x16 / 16.0f;
+    bq796xx_tx_program_init(TX_PIO, TX_SM, tx_pin_base, (float)clock_get_hz(clk_sys) * slot_ns / 1e9f);
+    tx_dma = dma_claim_unused_channel(true);
+
+    isosnoop_setup(rx_pin_base, snoop_sampling_pin, snoop_timer_disable_pin);
+    bq796xx_line_init(&line);
+}
+
+static void clear_slots(void) {
+    memset(words, 0, sizeof(words));
+    num_slots = 0;
+}
+
+static void put(uint32_t code, unsigned int count) {
+    for(unsigned int i=0; i<count && num_slots<MAX_SLOTS; i++) {
+        words[num_slots / SLOTS_PER_WORD] |= code << (2 * (num_slots % SLOTS_PER_WORD));
+        num_slots++;
+    }
+}
+
+static uint32_t code_positive(void) {
+    return bq796xx_phy_config.tx_inverted ? CODE_DATA_HIGH : CODE_DATA_LOW;
+}
+
+static uint32_t code_negative(void) {
+    return bq796xx_phy_config.tx_inverted ? CODE_DATA_LOW : CODE_DATA_HIGH;
+}
+
+static void put_bit(bool one) {
+    put(one ? code_positive() : code_negative(), 1);
+    put(one ? code_negative() : code_positive(), 1);
+}
+
+static void put_byte(uint8_t byte, bool start_of_frame) {
+    size_t start = num_slots;
+    put(code_positive(), 1); // preamble
+    put_bit(false);          // SYNC
+    put_bit(false);
+    put_bit(start_of_frame);
+    for(int bit=0; bit<8; bit++) {
+        put_bit(byte & (1u << bit));
+    }
+    put_bit(false);          // no byte error
+    put(code_negative(), 1); // postamble
+    size_t used = num_slots - start;
+    if(bq796xx_phy_config.byte_pitch_slots > used) {
+        put(CODE_IDLE, (unsigned int)(bq796xx_phy_config.byte_pitch_slots - used));
+    }
+}
+
+// Clock the prepared slots out and wait until the last has gone
+static void transmit(void) {
+    // A final idle word, so the driver is off when the state machine stalls
+    size_t num_words = (num_slots + SLOTS_PER_WORD - 1) / SLOTS_PER_WORD + 1;
+
+    dma_channel_config config = dma_channel_get_default_config((uint)tx_dma);
+    channel_config_set_transfer_data_size(&config, DMA_SIZE_32);
+    channel_config_set_read_increment(&config, true);
+    channel_config_set_write_increment(&config, false);
+    channel_config_set_dreq(&config, pio_get_dreq(TX_PIO, TX_SM, true));
+    dma_channel_configure((uint)tx_dma, &config, &TX_PIO->txf[TX_SM], words, num_words, true);
+
+    // Twice the time it should take, plus a margin
+    uint64_t expected_us = (uint64_t)num_words * SLOTS_PER_WORD * bq796xx_phy_config.slot_ns_x16 / 16000;
+    absolute_time_t deadline = make_timeout_time_us(2 * expected_us + 500);
+
+    const uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + TX_SM);
+    while(dma_channel_is_busy((uint)tx_dma) || !pio_sm_is_tx_fifo_empty(TX_PIO, TX_SM)) {
+        if(time_reached(deadline)) {
+            dma_channel_abort((uint)tx_dma);
+            break;
+        }
+    }
+    // The FIFO is empty; the stall flag sets once the last word is used up
+    TX_PIO->fdebug = stall;
+    while(!(TX_PIO->fdebug & stall) && !time_reached(deadline)) {
+        tight_loop_contents();
+    }
+}
+
+void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
+    const bq796xx_phy_config_t *c = &bq796xx_phy_config;
+    clear_slots();
+    for(unsigned int i=0; i<couplets; i++) {
+        size_t start = num_slots;
+        put(positive ? code_positive() : code_negative(), c->tone_half_slots);
+        put(positive ? code_negative() : code_positive(), c->tone_half_slots);
+        size_t used = num_slots - start;
+        if(c->tone_pitch_slots > used) {
+            put(CODE_IDLE, (unsigned int)(c->tone_pitch_slots - used));
+        }
+    }
+    transmit();
+}
+
+void bq796xx_phy_send_frame(const uint8_t *frame, size_t len) {
+    clear_slots();
+    for(size_t i=0; i<len; i++) {
+        put_byte(frame[i], i == 0);
+    }
+    transmit();
+}
+
+void bq796xx_phy_rx_reset(void) {
+    isosnoop_flush();
+    bq796xx_line_idle(&line);
+    have_held_symbol = false;
+}
+
+static uint8_t rx_polarity(uint8_t symbol) {
+    if(bq796xx_phy_config.rx_inverted) {
+        return (uint8_t)(((symbol & 0xA) >> 1) | ((symbol & 0x5) << 1));
+    }
+    return symbol;
+}
+
+static bool feed(uint8_t symbol, const uint8_t **frame, size_t *len) {
+    if(bq796xx_line_feed(&line, rx_polarity(symbol)) != BQ796XX_LINE_FRAME) {
+        return false;
+    }
+    *frame = line.frame;
+    *len = line.frame_ready_len;
+    return true;
+}
+
+bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len) {
+    if(have_held_symbol) {
+        have_held_symbol = false;
+        if(feed(held_symbol, frame, len)) {
+            return true;
+        }
+    }
+    uint8_t byte;
+    while(isosnoop_read(&byte, 1) == 1) {
+        if(feed(byte >> 4, frame, len)) {
+            held_symbol = byte & 0xF;
+            have_held_symbol = true;
+            return true;
+        }
+        if(feed(byte & 0xF, frame, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats) {
+    stats->bytes = line.bytes;
+    stats->byte_errors = line.byte_errors;
+    stats->bad_groups = line.bad_groups;
+    stats->tone_pulses = line.tone_pulses;
+    stats->frames_ok = line.frames_ok;
+    stats->frames_bad = line.frames_bad;
+    stats->fault_marks = line.fault_marks;
+}

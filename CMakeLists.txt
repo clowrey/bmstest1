@@ -33,6 +33,29 @@ include(boards/boards.cmake)
 
 set(BMS_BOARD "" CACHE STRING "Board to build for (see boards/README.md)")
 
+# Which BMBs the pack has: bmb3y for the Tesla ones on isoSPI, bq796xx for TI
+# BQ796xx chips on their daisy chain (same connector and wiring).
+set(BMS_BMB_DRIVER "bmb3y" CACHE STRING "BMB driver: bmb3y or bq796xx")
+set_property(CACHE BMS_BMB_DRIVER PROPERTY STRINGS bmb3y bq796xx)
+if(BMS_BMB_DRIVER STREQUAL "bmb3y")
+    set(BMS_BMB_DRIVER_SOURCES
+        bms/drivers/bmb3y/bmb3y.c
+        bms/drivers/bmb3y/crc.c
+        bms/drivers/isospi/isospi_master.c
+        bms/drivers/isospi/isospi_master_async.c
+    )
+elseif(BMS_BMB_DRIVER STREQUAL "bq796xx")
+    set(BMS_BMB_DRIVER_SOURCES
+        bms/drivers/bq796xx/bq796xx.c
+        bms/drivers/bq796xx/bq796xx_frame.c
+        bms/drivers/bq796xx/bq796xx_phy.c
+    )
+    add_compile_definitions(BMS_BMB_BQ796XX=1)
+else()
+    message(FATAL_ERROR "BMS_BMB_DRIVER must be bmb3y or bq796xx, not '${BMS_BMB_DRIVER}'")
+endif()
+message(STATUS "BMB driver: ${BMS_BMB_DRIVER}")
+
 add_executable(bms
     bms/app/bms.c
     bms/app/board_id.c
@@ -51,8 +74,7 @@ add_executable(bms
     bms/drivers/chip/pwm.c
     bms/sys/time/time.c
     bms/drivers/chip/watchdog.c
-    bms/drivers/bmb3y/bmb3y.c
-    bms/drivers/bmb3y/crc.c
+    ${BMS_BMB_DRIVER_SOURCES}
     bms/app/battery/balancing.c
     bms/app/battery/current_limits.c
     bms/app/battery/safety_checks.c
@@ -74,8 +96,6 @@ add_executable(bms
     bms/protocols/internal_serial/internal_serial.c
     bms/protocols/inverter/can.c
     bms/protocols/inverter/byd_can.c
-    bms/drivers/isospi/isospi_master.c
-    bms/drivers/isospi/isospi_master_async.c
     bms/drivers/isospi/isosnoop.c
     bms/app/state_machines/base.c
     bms/app/state_machines/contactors.c
@@ -105,7 +125,11 @@ target_include_directories(bms PRIVATE ${CMAKE_BINARY_DIR}/generated)
 
 pico_generate_pio_header(bms ${CMAKE_CURRENT_LIST_DIR}/vendor/can2040/pio/can2040.pio)
 
-pico_generate_pio_header(bms ${CMAKE_CURRENT_LIST_DIR}/bms/drivers/isospi/isospi_master.pio)
+if(BMS_BMB_DRIVER STREQUAL "bq796xx")
+    pico_generate_pio_header(bms ${CMAKE_CURRENT_LIST_DIR}/bms/drivers/bq796xx/bq796xx_tx.pio)
+else()
+    pico_generate_pio_header(bms ${CMAKE_CURRENT_LIST_DIR}/bms/drivers/isospi/isospi_master.pio)
+endif()
 pico_generate_pio_header(bms ${CMAKE_CURRENT_LIST_DIR}/bms/drivers/isospi/isosnoop.pio)
 #pico_generate_pio_header(isosnooper ${CMAKE_CURRENT_LIST_DIR}/isospi_scope.pio)
 #pico_generate_pio_header(isosnooper ${CMAKE_CURRENT_LIST_DIR}/isospi_device.pio)

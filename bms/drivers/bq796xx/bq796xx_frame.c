@@ -128,6 +128,13 @@ static bool try_frame(bq796xx_line_t *line) {
 }
 
 static bool frame_byte(bq796xx_line_t *line, uint8_t byte, bool start_of_frame) {
+    // With fault reporting on (DEV_CONF[FCOMM_EN], the reset default), a
+    // device with a fault sets the start mark on the three address bytes of
+    // the responses passing through it. There it doesn't start a frame.
+    if(start_of_frame && line->frame_len >= 1 && line->frame_len <= 3 && !(line->frame[0] & 0x80)) {
+        line->fault_marks++;
+        start_of_frame = false;
+    }
     if(start_of_frame && line->frame_len > 0) {
         // A new frame starts here, so whatever we were collecting never completed
         line->frames_bad++;

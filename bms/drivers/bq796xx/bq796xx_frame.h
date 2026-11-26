@@ -108,6 +108,7 @@ typedef struct {
     uint32_t tone_pulses;
     uint32_t frames_ok;
     uint32_t frames_bad;    // times a frame was cut short or failed its CRC
+    uint32_t fault_marks;   // start marks inside a response's address bytes (fault flags)
 } bq796xx_line_t;
 
 typedef enum {

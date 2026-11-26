@@ -12,7 +12,11 @@
 #include "../protocols/hmi_serial/hmi_serial.h"
 #include "../protocols/inverter/inverter.h"
 #include "../drivers/isospi/isosnoop.h"
+#ifdef BMS_BMB_BQ796XX
+#include "../drivers/bq796xx/bq796xx_phy.h"
+#else
 #include "../drivers/isospi/isospi_master.h"
+#endif
 #include "board_id.h"
 #include "firmware_id.h"
 #include "sys/events/events.h"
@@ -80,6 +84,15 @@ static void init_hw() {
     }
 #endif
 
+#ifdef BMS_BMB_BQ796XX
+    // Transmits with its own waveform generator, receives with the snooper
+    bq796xx_phy_setup(
+        PIN_ISOSPI_TX_EN,
+        PIN_ISOSPI_RX_HIGH,
+        PIN_ISOSNOOP_RX_DEBUG,
+        PIN_ISOSNOOP_TIMER_DISABLE
+    );
+#else
     isospi_master_setup(
         PIN_ISOSPI_TX_EN,
         PIN_ISOSPI_RX_HIGH
@@ -90,6 +103,7 @@ static void init_hw() {
         PIN_ISOSNOOP_RX_DEBUG,
         PIN_ISOSNOOP_TIMER_DISABLE
     );
+#endif
 #endif
 }
 
@@ -146,6 +160,9 @@ static void init_model() {
     info_printf("Board: %s\n", BMS_BOARD_NAME);
 #if ISOSPI_INVERT
     info_printf("isoSPI polarity: inverted\n");
+#endif
+#ifdef BMS_BMB_BQ796XX
+    info_printf("BMB driver: BQ796xx daisy chain (bring-up: console only, no cell data)\n");
 #endif
 #if defined(ISOSPI_LISTEN_ONLY) && ISOSPI_LISTEN_ONLY
     info_printf("isoSPI: listen only, this build never transmits\n");
