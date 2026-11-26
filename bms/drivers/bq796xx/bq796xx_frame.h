@@ -94,6 +94,8 @@ typedef struct {
     uint8_t slots[BQ796XX_SLOTS_PER_BYTE + 1];
     uint8_t num_slots;
     bool bad; // a symbol that is neither a zero nor a one in this group
+    bool byte_taken; // the 13 slots collected have already been decoded
+    bool overrun;    // and more pulses followed before the gap
 
     // Bytes collected towards a frame. After BQ796XX_LINE_FRAME the frame is
     // the first frame_ready_len bytes.

@@ -147,50 +147,9 @@ static bool frame_byte(bq796xx_line_t *line, uint8_t byte, bool start_of_frame) 
     return try_frame(line);
 }
 
-bq796xx_line_event_t bq796xx_line_feed(bq796xx_line_t *line, uint8_t symbol) {
-    if(line->frame_ready_len > 0) {
-        // The frame reported by the last call has been used; anything after it
-        // in the buffer belongs to the next one
-        line->frame_len = (uint16_t)(line->frame_len - line->frame_ready_len);
-        memmove(line->frame, &line->frame[line->frame_ready_len], line->frame_len);
-        line->frame_ready_len = 0;
-    }
-
-    if(symbol != BQ796XX_SYMBOL_GAP) {
-        if(symbol != BQ796XX_SYMBOL_ZERO && symbol != BQ796XX_SYMBOL_ONE) {
-            line->bad = true;
-        }
-        if(line->num_slots < sizeof(line->slots)) {
-            line->slots[line->num_slots] = symbol;
-        }
-        if(line->num_slots < UINT8_MAX) {
-            line->num_slots++;
-        }
-        return BQ796XX_LINE_NOTHING;
-    }
-
-    // A gap: the group is complete
-    uint8_t n = line->num_slots;
-    bool bad = line->bad;
-    line->num_slots = 0;
-    line->bad = false;
-    if(n == 0) {
-        return BQ796XX_LINE_NOTHING;
-    }
-
+// Decode the 13 slots just collected and add the byte to the frame
+static bq796xx_line_event_t take_byte(bq796xx_line_t *line) {
     const uint8_t *s = line->slots;
-    if(!bad && n == 4 && s[0] == BQ796XX_SYMBOL_ZERO && s[1] == BQ796XX_SYMBOL_ZERO &&
-            s[2] == BQ796XX_SYMBOL_ONE && s[3] == BQ796XX_SYMBOL_ONE) {
-        line->tone_pulses++;
-        return BQ796XX_LINE_NOTHING;
-    }
-    // Preamble and both SYNC slots read as zeros
-    if(bad || n != BQ796XX_SLOTS_PER_BYTE || s[0] != BQ796XX_SYMBOL_ZERO ||
-            s[1] != BQ796XX_SYMBOL_ZERO || s[2] != BQ796XX_SYMBOL_ZERO) {
-        line->bad_groups++;
-        return BQ796XX_LINE_NOTHING;
-    }
-
     bool start_of_frame = s[3] == BQ796XX_SYMBOL_ONE;
     uint8_t byte = 0;
     for(int bit=0; bit<8; bit++) {
@@ -207,8 +166,72 @@ bq796xx_line_event_t bq796xx_line_feed(bq796xx_line_t *line, uint8_t symbol) {
     return frame_byte(line, byte, start_of_frame) ? BQ796XX_LINE_FRAME : BQ796XX_LINE_NOTHING;
 }
 
+bq796xx_line_event_t bq796xx_line_feed(bq796xx_line_t *line, uint8_t symbol) {
+    if(line->frame_ready_len > 0) {
+        // The frame reported by the last call has been used; anything after it
+        // in the buffer belongs to the next one
+        line->frame_len = (uint16_t)(line->frame_len - line->frame_ready_len);
+        memmove(line->frame, &line->frame[line->frame_ready_len], line->frame_len);
+        line->frame_ready_len = 0;
+    }
+
+    if(symbol != BQ796XX_SYMBOL_GAP) {
+        if(line->byte_taken) {
+            // More pulses straight after a whole byte: it wasn't a clean one
+            if(!line->overrun) {
+                line->bad_groups++;
+                line->overrun = true;
+            }
+            return BQ796XX_LINE_NOTHING;
+        }
+        if(symbol != BQ796XX_SYMBOL_ZERO && symbol != BQ796XX_SYMBOL_ONE) {
+            line->bad = true;
+        }
+        if(line->num_slots < sizeof(line->slots)) {
+            line->slots[line->num_slots] = symbol;
+        }
+        if(line->num_slots < UINT8_MAX) {
+            line->num_slots++;
+        }
+        // A byte is complete at its 13th slot. Waiting for the gap after it
+        // would lose the last byte of a burst: the snooper packs two symbols
+        // into each byte it hands over, so that last gap can sit in its shift
+        // register until the next burst arrives.
+        const uint8_t *s = line->slots;
+        if(line->num_slots == BQ796XX_SLOTS_PER_BYTE && !line->bad && s[0] == BQ796XX_SYMBOL_ZERO &&
+                s[1] == BQ796XX_SYMBOL_ZERO && s[2] == BQ796XX_SYMBOL_ZERO) {
+            line->byte_taken = true;
+            return take_byte(line);
+        }
+        return BQ796XX_LINE_NOTHING;
+    }
+
+    // A gap: the group is complete
+    uint8_t n = line->num_slots;
+    bool bad = line->bad;
+    bool taken = line->byte_taken;
+    line->num_slots = 0;
+    line->bad = false;
+    line->byte_taken = false;
+    line->overrun = false;
+    if(n == 0 || taken) {
+        return BQ796XX_LINE_NOTHING;
+    }
+
+    const uint8_t *s = line->slots;
+    if(!bad && n == 4 && s[0] == BQ796XX_SYMBOL_ZERO && s[1] == BQ796XX_SYMBOL_ZERO &&
+            s[2] == BQ796XX_SYMBOL_ONE && s[3] == BQ796XX_SYMBOL_ONE) {
+        line->tone_pulses++;
+        return BQ796XX_LINE_NOTHING;
+    }
+    // Anything else (too short, an unknown symbol, or 13 slots that don't
+    // start with the preamble and the two SYNC zeros) is not a byte
+    line->bad_groups++;
+    return BQ796XX_LINE_NOTHING;
+}
+
 void bq796xx_line_idle(bq796xx_line_t *line) {
-    if(line->frame_len > line->frame_ready_len || line->num_slots > 0) {
+    if(line->frame_len > line->frame_ready_len || (line->num_slots > 0 && !line->byte_taken)) {
         line->frames_bad++;
     }
     line->frame_len = 0;
@@ -216,6 +239,8 @@ void bq796xx_line_idle(bq796xx_line_t *line) {
     line->out_of_step = false;
     line->num_slots = 0;
     line->bad = false;
+    line->byte_taken = false;
+    line->overrun = false;
 }
 
 size_t bq796xx_line_encode(uint8_t byte, bool start_of_frame, uint8_t *symbols) {

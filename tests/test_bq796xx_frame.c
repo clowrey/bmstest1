@@ -200,6 +200,20 @@ static void test_parse_response(void **state) {
     assert_int_equal(response.len, 128);
 }
 
+// The last frame the decoder reported: a frame is only valid until the next
+// symbol is fed, so it is copied when it is reported
+static uint8_t last_frame[BQ796XX_MAX_RESPONSE_LEN];
+static size_t last_len;
+
+static bool feed_symbol(bq796xx_line_t *line, uint8_t symbol) {
+    if(bq796xx_line_feed(line, symbol) != BQ796XX_LINE_FRAME) {
+        return false;
+    }
+    last_len = line->frame_ready_len;
+    memcpy(last_frame, line->frame, last_len);
+    return true;
+}
+
 static void test_line_decodes_captured_commands(void **state) {
     (void)state;
     bq796xx_line_t line;
@@ -244,7 +258,7 @@ static int feed_frame(bq796xx_line_t *line, const uint8_t *frame, size_t len, bo
         size_t n = bq796xx_line_encode(frame[i], mark_start && i == 0, symbols);
         assert_int_equal(n, BQ796XX_SLOTS_PER_BYTE + 1);
         for(size_t j=0; j<n; j++) {
-            if(bq796xx_line_feed(line, symbols[j]) == BQ796XX_LINE_FRAME) {
+            if(feed_symbol(line, symbols[j])) {
                 frames++;
             }
         }
@@ -274,7 +288,7 @@ static void test_line_responses_without_start_mark(void **state) {
         size_t n = make_response(frame, dev, 0x0580, data, sizeof(data));
         assert_int_equal(feed_frame(&line, frame, n, false), 1);
         bq796xx_response_t response;
-        assert_int_equal(bq796xx_parse_response(line.frame, line.frame_ready_len, &response), n);
+        assert_int_equal(bq796xx_parse_response(last_frame, last_len, &response), n);
         assert_int_equal(response.dev, dev);
     }
     assert_int_equal(line.frames_ok, 3);
@@ -295,16 +309,48 @@ static void test_line_fault_marks_in_response(void **state) {
         uint8_t symbols[BQ796XX_SLOTS_PER_BYTE + 1];
         size_t count = bq796xx_line_encode(frame[i], i >= 1 && i <= 3, symbols);
         for(size_t j=0; j<count; j++) {
-            if(bq796xx_line_feed(&line, symbols[j]) == BQ796XX_LINE_FRAME) {
+            if(feed_symbol(&line, symbols[j])) {
                 frames++;
             }
         }
     }
     assert_int_equal(frames, 1);
-    assert_int_equal(line.frame_ready_len, n);
-    assert_memory_equal(line.frame, frame, n);
+    assert_int_equal(last_len, n);
+    assert_memory_equal(last_frame, frame, n);
     assert_int_equal(line.fault_marks, 3);
     assert_int_equal(line.frames_bad, 0);
+}
+
+static void test_line_last_byte_needs_no_gap(void **state) {
+    (void)state;
+    // The gap after the last byte of a burst can be held back by the snooper
+    // until the next burst: the frame must be complete without it
+    bq796xx_line_t line;
+    bq796xx_line_init(&line);
+    int frames = 0;
+    size_t total = sizeof(FRAME_ADDR_WR);
+    for(size_t i=0; i<total; i++) {
+        uint8_t symbols[BQ796XX_SLOTS_PER_BYTE + 1];
+        size_t n = bq796xx_line_encode(FRAME_ADDR_WR[i], i == 0, symbols);
+        if(i == total - 1) {
+            n--; // no gap after the last byte
+        }
+        for(size_t j=0; j<n; j++) {
+            if(feed_symbol(&line, symbols[j])) {
+                frames++;
+            }
+        }
+    }
+    assert_int_equal(frames, 1);
+    assert_int_equal(last_len, total);
+    assert_memory_equal(last_frame, FRAME_ADDR_WR, total);
+
+    // A pause now is not a cut-off frame, and the late gap changes nothing
+    bq796xx_line_idle(&line);
+    assert_int_equal(line.frames_bad, 0);
+    assert_int_equal(bq796xx_line_feed(&line, BQ796XX_SYMBOL_GAP), BQ796XX_LINE_NOTHING);
+    assert_int_equal(feed_frame(&line, FRAME_STACK_DEV, sizeof(FRAME_STACK_DEV), true), 1);
+    assert_int_equal(line.bad_groups, 0);
 }
 
 static void test_line_resyncs_after_joining_mid_frame(void **state) {
@@ -347,7 +393,8 @@ static void test_line_resyncs_after_joining_mid_frame(void **state) {
     // A command's start mark drops whatever was being collected
     assert_int_equal(feed_frame(&line, frame, 5, false), 0);
     assert_int_equal(feed_frame(&line, FRAME_ADDR_WR, sizeof(FRAME_ADDR_WR), true), 1);
-    assert_memory_equal(line.frame, FRAME_ADDR_WR, sizeof(FRAME_ADDR_WR));
+    assert_int_equal(last_len, sizeof(FRAME_ADDR_WR));
+    assert_memory_equal(last_frame, FRAME_ADDR_WR, sizeof(FRAME_ADDR_WR));
 }
 
 static void test_line_rejects_other_traffic(void **state) {
@@ -359,7 +406,9 @@ static void test_line_rejects_other_traffic(void **state) {
     for(size_t i=0; i<sizeof(other) - 1; i++) {
         assert_int_equal(bq796xx_line_feed(&line, symbol_of(other[i])), BQ796XX_LINE_NOTHING);
     }
-    assert_int_equal(line.bytes, 0);
+    // The 14-slot group starts like a byte: it is taken at its 13th slot and
+    // then counted as bad for the pulse that follows
+    assert_int_equal(line.bytes, 1);
     assert_int_equal(line.frames_ok, 0);
     assert_int_equal(line.bad_groups, 6);
 }
@@ -377,6 +426,7 @@ int main(void) {
         cmocka_unit_test(test_line_encode_matches_capture),
         cmocka_unit_test(test_line_responses_without_start_mark),
         cmocka_unit_test(test_line_fault_marks_in_response),
+        cmocka_unit_test(test_line_last_byte_needs_no_gap),
         cmocka_unit_test(test_line_resyncs_after_joining_mid_frame),
         cmocka_unit_test(test_line_rejects_other_traffic),
     };
