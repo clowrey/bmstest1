@@ -42,6 +42,9 @@ void bq796xx_phy_update_timing(void);
 void bq796xx_phy_send_tone(bool positive, unsigned int couplets);
 void bq796xx_phy_send_frame(const uint8_t *frame, size_t len);
 
+// Microseconds from a free-running clock, for timing out a wait
+uint32_t bq796xx_phy_now_us(void);
+
 // Forget anything received so far (call before a transaction)
 void bq796xx_phy_rx_reset(void);
 // Decode what the snooper has heard since the last call. Returns true with a

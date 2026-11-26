@@ -47,6 +47,7 @@ if(BMS_BMB_DRIVER STREQUAL "bmb3y")
 elseif(BMS_BMB_DRIVER STREQUAL "bq796xx")
     set(BMS_BMB_DRIVER_SOURCES
         bms/drivers/bq796xx/bq796xx.c
+        bms/drivers/bq796xx/bq796xx_cli.c
         bms/drivers/bq796xx/bq796xx_frame.c
         bms/drivers/bq796xx/bq796xx_phy.c
     )

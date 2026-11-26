@@ -162,7 +162,7 @@ static void init_model() {
     info_printf("isoSPI polarity: inverted\n");
 #endif
 #ifdef BMS_BMB_BQ796XX
-    info_printf("BMB driver: BQ796xx daisy chain (bring-up: console only, no cell data)\n");
+    info_printf("BMB driver: BQ796xx daisy chain\n");
 #endif
 #if defined(ISOSPI_LISTEN_ONLY) && ISOSPI_LISTEN_ONLY
     info_printf("isoSPI: listen only, this build never transmits\n");

@@ -254,6 +254,18 @@ static const char *cmd_version(char *args) {
 static const char *cmd_bq(char *args) {
     return bq796xx_cli(args);
 }
+
+static const char *cmd_cells_raw(char *args) {
+    (void)args;
+    bq796xx_print_physical_cells();
+    return NULL;
+}
+
+static const char *cmd_temps(char *args) {
+    (void)args;
+    bq796xx_print_temperatures(&model);
+    return NULL;
+}
 #else
 static const char *cmd_cells_raw(char *args) {
     (void)args;
@@ -411,11 +423,10 @@ static const cli_command_t commands[] = {
     {"ads", NULL, cmd_ads, "ADS1115 readings, scan rate and errors"},
     {"ina", NULL, cmd_ina, "INA228/INA237/INA238 current, charge, temperatures and sampling stats"},
 #ifdef BMS_BMB_BQ796XX
-    {"bq", "<subcommand>", cmd_bq, "BQ796xx daisy chain bring-up (bq alone lists the subcommands)"},
-#else
+    {"bq", "<subcommand>", cmd_bq, "BQ796xx daisy chain by hand (bq alone lists the subcommands)"},
+#endif
     {"cells_raw", NULL, cmd_cells_raw, "last reading of every BMB channel (* = in the cell map)"},
     {"temps", NULL, cmd_temps, "every BMB thermistor channel (#n = in the profile) and die temperature"},
-#endif
     {"supervisor", NULL, cmd_supervisor, "supervisor state, reasons and the cell map it enforces"},
 };
 #define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))

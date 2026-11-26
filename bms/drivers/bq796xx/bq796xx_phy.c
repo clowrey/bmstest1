@@ -158,6 +158,10 @@ void bq796xx_phy_send_frame(const uint8_t *frame, size_t len) {
     transmit();
 }
 
+uint32_t bq796xx_phy_now_us(void) {
+    return time_us_32();
+}
+
 void bq796xx_phy_rx_reset(void) {
     isosnoop_flush();
     bq796xx_line_idle(&line);

@@ -110,8 +110,12 @@ _Static_assert(PROFILE_POPCOUNT4(CELL_PRESENCE_WORDS) == NUM_CELLS,
 _Static_assert(PROFILE_THERMISTOR_COUNT(THERMISTOR_PRESENCE) == NUM_MODULES,
                "THERMISTOR_PRESENCE must have one entry per BMB (NUM_MODULES)");
 _Static_assert(NUM_MODULES <= 8, "THERMISTOR_PRESENCE checks cover up to 8 BMBs");
+#ifdef BMS_BMB_BQ796XX
+// BQ796xx chips: bit n-1 = a thermistor on GPIO n, so anything up to 0xFF
+#else
 _Static_assert((PROFILE_OR8(THERMISTOR_PRESENCE) & ~0x3) == 0,
                "THERMISTOR_PRESENCE entries are 0x0-0x3 (bit 0 = channel A, bit 1 = channel B)");
+#endif
 _Static_assert(PROFILE_POPCOUNT8(THERMISTOR_PRESENCE) == NUM_THERMISTORS,
                "THERMISTOR_PRESENCE must have exactly NUM_THERMISTORS bits set");
 _Static_assert(NAMEPLATE_CAPACITY_AH > 0, "NAMEPLATE_CAPACITY_AH must be positive");
