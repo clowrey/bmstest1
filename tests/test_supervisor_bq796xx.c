@@ -76,6 +76,19 @@ static void feed_frame(const uint8_t *frame, size_t len, bool mark_start) {
     }
 }
 
+// A reply from a chain with a fault: each device that passes it on marks its
+// three address bytes (DEV_CONF[FCOMM_EN]), as these chips do once our
+// configuration writes have set their customer CRC fault
+static void feed_reply_with_fault_marks(const uint8_t *frame, size_t len) {
+    for(size_t i=0; i<len; i++) {
+        uint8_t symbols[BQ796XX_SLOTS_PER_BYTE + 1];
+        size_t n = bq796xx_line_encode(frame[i], i >= 1 && i <= 3, symbols);
+        for(size_t j=0; j<n; j++) {
+            feed_symbol(symbols[j]);
+        }
+    }
+}
+
 static void send_read_command(uint16_t reg, size_t count) {
     uint8_t frame[BQ796XX_MAX_COMMAND_LEN];
     size_t n = bq796xx_build_read(frame, BQ796XX_REQ_STACK_READ, 0, reg, count);
@@ -225,6 +238,50 @@ static void test_a_damaged_reply_is_not_used(void **state) {
     assert_int_in_range(snoop.scan_mV[bq796xx_physical_index(0, 4)], input_mV[0][4] - 1, input_mV[0][4] + 1);
 }
 
+// With fault marks on the address bytes, a damaged reply costs that device
+// only, wherever it is in the chain: the next reply's first mark puts the
+// decoder back in step
+static void test_a_damaged_reply_among_fault_marked_ones_costs_only_itself(void **state) {
+    (void)state;
+    for(int damaged=0; damaged<DEVICES; damaged++) {
+        send_read_command(BQ796XX_REG_VCELL16_HI, 2 * BQ796XX_CELLS_PER_DEVICE);
+        for(int d=DEVICES-1; d>=0; d--) {
+            uint8_t frame[BQ796XX_MAX_RESPONSE_LEN];
+            size_t n = build_vcell_reply(frame, d);
+            if(d == damaged) {
+                frame[10] ^= 0x04;
+            }
+            feed_reply_with_fault_marks(frame, n);
+        }
+        assert_true(end_scan_with_next_command());
+        assert_int_equal(snoop.scan_module_ok, 0xFF & ~(1U << damaged));
+        for(int d=0; d<DEVICES; d++) {
+            if(d != damaged) {
+                assert_int_in_range(snoop.scan_mV[bq796xx_physical_index(d, 4)], input_mV[d][4] - 1, input_mV[d][4] + 1);
+            }
+        }
+    }
+    // And undamaged, every one
+    send_read_command(BQ796XX_REG_VCELL16_HI, 2 * BQ796XX_CELLS_PER_DEVICE);
+    for(int d=DEVICES-1; d>=0; d--) {
+        uint8_t frame[BQ796XX_MAX_RESPONSE_LEN];
+        size_t n = build_vcell_reply(frame, d);
+        feed_reply_with_fault_marks(frame, n);
+    }
+    assert_true(end_scan_with_next_command());
+    assert_int_equal(snoop.scan_module_ok, 0xFF);
+}
+
+// Input 16 has no channel: a cell's worth on it, either way round, spoils the
+// device's readings
+static void test_a_negative_voltage_on_the_sixteenth_input_is_seen(void **state) {
+    (void)state;
+    input_mV[2][16] = -3300;
+    send_scan(0xFF);
+    assert_true(end_scan_with_next_command());
+    assert_int_equal(snoop.scan_module_ok, 0xFF & ~(1U << 2));
+}
+
 static void test_cells_where_the_map_has_none(void **state) {
     (void)state;
     int16_t min_mV, max_mV;
@@ -306,6 +363,8 @@ int main(void) {
         cmocka_unit_test_setup(test_scans_back_to_back, setup),
         cmocka_unit_test_setup(test_a_device_that_does_not_answer, setup),
         cmocka_unit_test_setup(test_a_damaged_reply_is_not_used, setup),
+        cmocka_unit_test_setup(test_a_damaged_reply_among_fault_marked_ones_costs_only_itself, setup),
+        cmocka_unit_test_setup(test_a_negative_voltage_on_the_sixteenth_input_is_seen, setup),
         cmocka_unit_test_setup(test_cells_where_the_map_has_none, setup),
         cmocka_unit_test_setup(test_bad_cells_are_seen, setup),
         cmocka_unit_test_setup(test_out_of_step_with_the_snooper_bytes, setup),

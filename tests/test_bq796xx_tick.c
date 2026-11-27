@@ -119,6 +119,7 @@ void store_bmb_die_temperature(bms_model_t *model, uint8_t module_index, int16_t
 // --- The simulated chain ---
 
 #define QUEUE_FRAMES (NUM_MODULES + 1)
+#define TSREF_RAW 0x7311 // 5.0V
 
 static struct {
     // State of the chips (they all share it, bar the addresses)
@@ -131,6 +132,11 @@ static struct {
     bool addressed[NUM_MODULES];
     int top_position;      // chip told it is top of the stack, or -1
     bool adc_running;
+    bool adc_has_results;  // the result registers hold readings (cleared by a reset)
+    bool adc_frozen;       // stopped by SLEEP: SLEEP to ACTIVE sets it going again
+    int cell_offset_mV;    // what the cells have drifted by
+    int frozen_offset_mV;  // and had, when the ADC last stopped
+    int16_t tsref_raw;
     uint16_t address_reg;  // register the addresses were written to
 
     // Balancing, per chip and input (index input - 1): the timer registers,
@@ -150,6 +156,10 @@ static struct {
     bool deaf;             // nothing we send arrives, tones included
     int lose_bal_go;       // this many BAL_GO writes don't arrive
     bool no_balance_status; // reads of BAL_STAT go unanswered
+    int lose_adc_go;       // this many ADC_CTRL1 writes don't arrive
+    bool adc_stays_frozen; // the ADC doesn't carry on after SLEEP to ACTIVE
+    bool miss_sleep_to_active; // the chips don't hear SLEEP to ACTIVE tones
+    bool hot;              // every chip's die is above 105C: balancing paused, timers stopped
 
     // What the driver did
     int wake_tones, sleep_to_active_tones, sleeps, shutdowns, commands;
@@ -171,6 +181,8 @@ static void chain_reset_chips(void) {
     memset(chain.addressed, 0, sizeof(chain.addressed));
     chain.top_position = -1;
     chain.adc_running = false;
+    chain.adc_has_results = false;
+    chain.adc_frozen = false;
     chain.asleep = false;
     memset(chain.cb_timer, 0, sizeof(chain.cb_timer));
     memset(chain.fet_armed, 0, sizeof(chain.fet_armed));
@@ -185,12 +197,17 @@ static bool input_has_cell(int position, int input) {
     return physical_index >= 0 && bmb3y_logical_index(presence, physical_index) >= 0;
 }
 
-// A balancing FET is on from the BAL_GO that armed it until its timer runs
-// out, asleep or not, as long as the chip is powered
-static bool fet_on(int position, int input) {
+// An input is balancing from the BAL_GO that armed it until its timer runs
+// out, asleep or not, as long as the chip is powered. Its FET is on unless the
+// chip is paused for heat (which also stops the timer: see tick()).
+static bool input_balancing(int position, int input) {
     return chain.awake && input >= 1 && input <= BQ796XX_CELLS_PER_DEVICE &&
         chain.fet_armed[position][input - 1] &&
         (int32_t)(chain.fet_off_us[position][input - 1] - now_us) > 0;
+}
+
+static bool fet_on(int position, int input) {
+    return !chain.hot && input_balancing(position, input);
 }
 
 static int fets_on_chip(int position) {
@@ -280,8 +297,15 @@ static uint8_t chip_balance_status(int position) {
     if(chain.cb_refused[position]) {
         status |= BQ796XX_BAL_STAT_INVALID_CBCONF;
     }
-    if(fets_on_chip(position) > 0) {
+    bool balancing = false;
+    for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+        balancing = balancing || input_balancing(position, input);
+    }
+    if(balancing) {
         status |= BQ796XX_BAL_STAT_CB_RUN;
+        if(chain.hot) {
+            status |= BQ796XX_BAL_STAT_CB_INPAUSE | BQ796XX_BAL_STAT_OT_PAUSE_DET;
+        }
     } else if(chain.cb_started[position]) {
         status |= BQ796XX_BAL_STAT_CB_DONE;
     }
@@ -294,6 +318,20 @@ static void chain_power_on(void) {
     chain.silent_position = -1;
     chain.unmapped_input_mV = -14;
     chain.empty_input_mV = 450;
+    chain.tsref_raw = TSREF_RAW;
+}
+
+// The ADC stops: the result registers keep what it last read
+static void chain_adc_stop(void) {
+    if(chain.adc_running) {
+        chain.frozen_offset_mV = chain.cell_offset_mV;
+    }
+    chain.adc_running = false;
+}
+
+static void chain_adc_start(void) {
+    chain.adc_running = true;
+    chain.adc_has_results = true;
 }
 
 static void queue_frame(const uint8_t *frame, size_t len) {
@@ -314,7 +352,7 @@ static int16_t mV_to_vcell(int mV) {
 
 // The cell a chip's input has, in mV, as the simulated pack has it
 static int cell_mV(int position, int input) {
-    return 3300 + 10 * position + input;
+    return 3300 + 10 * position + input + chain.cell_offset_mV;
 }
 
 // And as the chip measures it: a cell being bled reads low, through the
@@ -331,7 +369,6 @@ static int measured_cell_mV(int position, int input) {
     return mV;
 }
 
-#define TSREF_RAW 0x7311
 #define DIE_RAW 1260 // 31.5C
 
 // One register byte of the chip at `position`
@@ -343,8 +380,12 @@ static uint8_t chip_register(int position, uint16_t reg) {
         int input = BQ796XX_CELLS_PER_DEVICE - (reg - BQ796XX_REG_VCELL16_HI) / 2;
         int physical_index = bq796xx_physical_index(position, input);
         int16_t raw;
-        if(!chain.adc_running) {
+        if(!chain.adc_has_results) {
             raw = BQ796XX_ADC_NOT_READ;
+        } else if(!chain.adc_running) {
+            // What it read before it stopped
+            raw = physical_index < 0 || bmb3y_logical_index(presence, physical_index) < 0 ? mV_to_vcell(chain.empty_input_mV) :
+                mV_to_vcell(cell_mV(position, input) - chain.cell_offset_mV + chain.frozen_offset_mV);
         } else if(physical_index < 0) {
             raw = mV_to_vcell(chain.unmapped_input_mV);
         } else if(bmb3y_logical_index(presence, physical_index) >= 0) {
@@ -356,19 +397,23 @@ static uint8_t chip_register(int position, uint16_t reg) {
         return pair[(reg - BQ796XX_REG_VCELL16_HI) % 2];
     }
     if(reg >= BQ796XX_REG_TSREF_HI && reg < BQ796XX_REG_TSREF_HI + 2) {
-        put16(pair, TSREF_RAW);
+        put16(pair, chain.adc_has_results ? chain.tsref_raw : BQ796XX_ADC_NOT_READ);
         return pair[reg - BQ796XX_REG_TSREF_HI];
     }
     if(reg >= BQ796XX_REG_GPIO1_HI && reg < BQ796XX_REG_GPIO1_HI + 2 * BQ796XX_GPIOS_PER_DEVICE) {
         int gpio = 1 + (reg - BQ796XX_REG_GPIO1_HI) / 2;
         // A thermistor at 25C sits at half of TSREF; an unused GPIO near ground
         bool listed = bq796xx_thermistor_index(THERMISTOR_PRESENCE_BY_MODULE, position, gpio) >= 0;
-        put16(pair, listed ? (int16_t)(0.5f * TSREF_RAW * BQ796XX_TSREF_UV_PER_LSB / BQ796XX_GPIO_UV_PER_LSB) : 0x0130);
+        int16_t raw = listed ? (int16_t)(0.5f * chain.tsref_raw * BQ796XX_TSREF_UV_PER_LSB / BQ796XX_GPIO_UV_PER_LSB) : 0x0130;
+        put16(pair, chain.adc_has_results ? raw : BQ796XX_ADC_NOT_READ);
         return pair[(reg - BQ796XX_REG_GPIO1_HI) % 2];
     }
     if(reg >= BQ796XX_REG_DIETEMP1_HI && reg < BQ796XX_REG_DIETEMP1_HI + 2) {
-        put16(pair, DIE_RAW);
+        put16(pair, chain.adc_has_results ? DIE_RAW : BQ796XX_ADC_NOT_READ);
         return pair[reg - BQ796XX_REG_DIETEMP1_HI];
+    }
+    if(reg == BQ796XX_REG_DEV_STAT) {
+        return chain.adc_running ? BQ796XX_DEV_STAT_MAIN_RUN : 0;
     }
     if(reg == BQ796XX_REG_DIR0_ADDR || reg == BQ796XX_REG_DIR1_ADDR) {
         return chain.address[position];
@@ -406,6 +451,11 @@ static void chain_command(const uint8_t *frame, size_t len) {
     if(cmd.type == BQ796XX_REQ_BROADCAST_WRITE_REVERSE) {
         if(cmd.reg == BQ796XX_REG_CONTROL1) {
             chain.reverse = cmd.data[0] & BQ796XX_CONTROL1_DIR_SEL;
+            if(cmd.data[0] & BQ796XX_CONTROL1_GOTO_SHUTDOWN) {
+                chain.fets_on_at_shutdown += fets_on();
+                chain.awake = false;
+                chain.shutdowns++;
+            }
         } else if(cmd.reg == BQ796XX_REG_COMM_CTRL) {
             chain.top_position = -1;
         }
@@ -452,7 +502,9 @@ static void chain_command(const uint8_t *frame, size_t len) {
                 // Balancing carries on in SLEEP
                 chain.fets_on_at_sleep += fets_on();
                 chain.asleep = true;
-                chain.adc_running = false;
+                // The ADC is frozen, and carries on after SLEEP to ACTIVE
+                chain.adc_frozen = chain.adc_running;
+                chain_adc_stop();
                 chain.sleeps++;
             }
             if(value & BQ796XX_CONTROL1_GOTO_SHUTDOWN) {
@@ -476,7 +528,13 @@ static void chain_command(const uint8_t *frame, size_t len) {
         } else if(cmd.reg == BQ796XX_REG_COMM_CTRL) {
             chain.next_to_address = -1;
         } else if(cmd.reg == BQ796XX_REG_ADC_CTRL1) {
-            chain.adc_running = (cmd.data[0] & 0x04) != 0;
+            if(chain.lose_adc_go > 0) {
+                chain.lose_adc_go--;
+            } else if(cmd.data[0] & 0x04) {
+                chain_adc_start();
+            } else {
+                chain_adc_stop();
+            }
         }
         return;
     }
@@ -524,8 +582,12 @@ void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
         chain.ready_us = now_us + 10000u * NUM_MODULES;
     } else if(couplets == BQ796XX_TONE_SLEEP_TO_ACTIVE) {
         chain.sleep_to_active_tones++;
-        if(chain.awake) {
+        if(chain.awake && chain.asleep && !chain.miss_sleep_to_active) {
             chain.asleep = false;
+            if(chain.adc_frozen && !chain.adc_stays_frozen) {
+                chain_adc_start();
+            }
+            chain.adc_frozen = false;
         }
     } else {
         fail_msg("unexpected tone of %u couplets", couplets);
@@ -568,6 +630,16 @@ static void tick(void) {
     stored_millis += TIMESTEP_PERIOD_MS;
     stored_millis64 += TIMESTEP_PERIOD_MS;
     now_us += TIMESTEP_PERIOD_MS * 1000;
+    if(chain.hot) {
+        // Paused for heat: the timers stand still
+        for(int p=0; p<NUM_MODULES; p++) {
+            for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+                if(input_balancing(p, input)) {
+                    chain.fet_off_us[p][input - 1] += TIMESTEP_PERIOD_MS * 1000;
+                }
+            }
+        }
+    }
     chain_watch();
 
     // What the rest of the BMS makes of the stored cell voltages
@@ -788,8 +860,9 @@ static void test_no_cell_data_while_the_adc_has_none(void **state) {
     millis_t last_good = model.cell_voltages_millis;
     int before = cells_stored;
 
-    // The ADC stops by itself (as after a reset we didn't see)
+    // The ADC stops and its results are gone (as after a reset we didn't see)
     chain.adc_running = false;
+    chain.adc_has_results = false;
     ticks(CYCLE);
     assert_int_equal(cells_stored, before);
     assert_int_equal(model.cell_voltages_millis, last_good);
@@ -822,10 +895,20 @@ static void test_slow_mode_sleeps_between_reads(void **state) {
     assert_true(chain.asleep);
     assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
 
-    // Leaving slow mode: read at the fast rate again, on fresh readings
+    // Leaving slow mode, halfway through a sleep: woken and read at once,
+    // and slow mode ends on those fresh readings
+    ticks(SLOW_CYCLE / 2);
+    assert_true(chain.asleep);
+    millis_t asked_at = millis();
     bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_NONE;
     model.system_sm.state = SYSTEM_STATE_OPERATING;
-    ticks(SLOW_CYCLE + CYCLE);
+    int waited = 0;
+    while(model.cell_voltages_millis <= asked_at && waited < 2 * CYCLE) {
+        tick();
+        waited++;
+    }
+    assert_true(waited <= 5);
+    ticks(CYCLE);
     assert_false(model.cell_voltage_slow_mode);
     assert_false(chain.asleep);
     stored = cells_stored;
@@ -853,6 +936,140 @@ static void test_very_low_cells_shut_the_chips_down(void **state) {
     ticks(4 * CYCLE);
     assert_true(link_is("up"));
     assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
+}
+
+// A low cell with the contactors open, then a whole slow cycle: the chips
+// asleep, the readings from it stored
+static void enter_slow_mode(void) {
+    model.system_sm.state = SYSTEM_STATE_INACTIVE;
+    model.contactor_sm.state = CONTACTORS_STATE_OPEN;
+    bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_WARNING;
+    ticks(SLOW_CYCLE + CYCLE);
+    assert_true(model.cell_voltage_slow_mode);
+    assert_true(chain.asleep);
+}
+
+// Ticks until a reading is stored that is newer than `since`, at most `limit`
+static int ticks_until_stored_after(millis_t since, int limit) {
+    int n = 0;
+    while(model.cell_voltages_millis <= since && n < limit) {
+        tick();
+        n++;
+    }
+    return n;
+}
+
+static void test_a_chain_that_misses_the_wake_from_sleep_is_started_again_at_once(void **state) {
+    (void)state;
+    bring_up();
+    enter_slow_mode();
+    millis_t last_good = model.cell_voltages_millis;
+    int tones = chain.wake_tones;
+
+    // The chips don't hear the SLEEP to ACTIVE tone: the driver sees it in
+    // the same step, and wakes them with a reset instead
+    chain.miss_sleep_to_active = true;
+    int n = ticks_until_stored_after(last_good, 2 * SLOW_CYCLE);
+    assert_true(chain.wake_tones > tones);
+    // Back within a few seconds of the slow cycle's start, far inside the
+    // slow-mode stale limit
+    assert_true(model.cell_voltages_millis - last_good < BMB3Y_SLOW_MODE_PERIOD_MS + 5000);
+    assert_true(n < 2 * SLOW_CYCLE);
+    assert_true(model.cell_voltage_slow_mode);
+}
+
+static void test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate(void **state) {
+    (void)state;
+    bring_up();
+    enter_slow_mode();
+    millis_t last_good = model.cell_voltages_millis;
+    int tones = chain.wake_tones;
+
+    // At the next slow cycle the reads fail (a chip gone quiet): the chain is
+    // started again straight away, and tried again at the fast rate, not once
+    // a slow cycle
+    chain.silent_position = 3;
+    ticks(SLOW_CYCLE);
+    assert_true(chain.wake_tones > tones);
+    tones = chain.wake_tones;
+    ticks(4 * CYCLE);
+    assert_true(chain.wake_tones - tones >= 3);
+    assert_int_equal(model.cell_voltages_millis, last_good);
+
+    // Back: read, and asleep between slow cycles again
+    chain.silent_position = -1;
+    int n = ticks_until_stored_after(last_good, 2 * SLOW_CYCLE);
+    assert_true(n < 10 * CYCLE);
+    ticks(CYCLE);
+    assert_true(chain.asleep);
+    assert_true(model.cell_voltage_slow_mode);
+    // Every reading the BMS kept on the way was well inside the slow-mode
+    // stale limit
+    assert_true(millis() - model.cell_voltages_millis < BMB3Y_SLOW_MODE_PERIOD_MS + 2000);
+}
+
+static void test_an_adc_that_stays_frozen_after_sleep_is_not_trusted(void **state) {
+    (void)state;
+    bring_up();
+    enter_slow_mode();
+    millis_t last_good = model.cell_voltages_millis;
+
+    // The cells move while the chips sleep; on waking the ADC neither
+    // carries on by itself nor takes our start. Its registers still hold the
+    // readings from before the sleep, with nothing in them to show it.
+    chain.cell_offset_mV = 60;
+    chain.adc_stays_frozen = true;
+    chain.lose_adc_go = 1;
+    int tones = chain.wake_tones;
+    ticks_until_stored_after(last_good, 2 * SLOW_CYCLE);
+    // The first readings stored after the sleep are the cells as they are
+    // now: the chain was started afresh rather than read
+    assert_true(chain.wake_tones > tones);
+    assert_int_in_range(stored_cell_mV[0], cell_mV(0, 1) - 1, cell_mV(0, 1) + 1);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+}
+
+static void test_very_low_cells_while_the_chain_wakes_still_shut_it_down(void **state) {
+    (void)state;
+    // The very first wake: the tone is on its way up when the cells turn out
+    // too low
+    for(int i=0; i<CYCLE && !link_is("waking"); i++) {
+        tick();
+    }
+    assert_true(link_is("waking"));
+    bms_event_slots[ERR_CELL_VOLTAGE_VERY_LOW].level = LEVEL_FATAL;
+    ticks(CYCLE);
+    assert_int_equal(chain.shutdowns, 1);
+    assert_false(chain.awake);
+    assert_int_equal(chain.commands_while_not_ready, 0);
+}
+
+static void test_a_thermistor_reference_that_is_off_makes_its_thermistors_faults(void **state) {
+    (void)state;
+    bring_up();
+    // TSREF collapsed: the dividers still read something, but not a temperature
+    chain.tsref_raw = 40;
+    ticks(CYCLE);
+    for(int i=0; i<NUM_THERMISTORS; i++) {
+        assert_false(stored_thermistor_valid[i]);
+    }
+    // The cell readings carry on
+    assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
+    assert_true(link_is("up"));
+
+    chain.tsref_raw = TSREF_RAW;
+    ticks(CYCLE);
+    for(int i=0; i<NUM_THERMISTORS; i++) {
+        assert_true(stored_thermistor_valid[i]);
+    }
+}
+
+static void test_a_negative_voltage_on_an_empty_input_is_flagged(void **state) {
+    (void)state;
+    bring_up();
+    chain.unmapped_input_mV = -3300;
+    ticks(CYCLE);
+    assert_true(get_event_level(ERR_ABSENT_CHANNEL_VOLTAGE) != LEVEL_NONE);
 }
 
 static void test_switched_off_it_leaves_the_link_alone(void **state) {
@@ -1144,6 +1361,57 @@ static void test_a_lost_stop_is_sent_again(void **state) {
     assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
 }
 
+static void test_a_lost_stop_that_cannot_be_checked_holds_the_readings_back(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // The stop's BAL_GO is lost and the status read that would show it goes
+    // unanswered: the FETs stay on, so nothing may be stored (the stand-in
+    // store_cell_voltage fails the test if it is)
+    memset(sm_request, 0, sizeof(sm_request));
+    chain.lose_bal_go = 1;
+    chain.no_balance_status = true;
+    int stored = cells_stored;
+    ticks(3 * CYCLE);
+    assert_int_equal(chain.bal_go_lost, 1);
+    assert_int_equal(cells_stored, stored);
+    assert_true(model.balancing_active);
+
+    // Once the chips can say they have stopped, readings are stored again
+    chain.no_balance_status = false;
+    ticks(3 * CYCLE);
+    assert_int_equal(fets_on(), 0);
+    assert_true(cells_stored > stored);
+    assert_false(model.balancing_active);
+}
+
+static void test_a_chip_paused_for_heat_is_not_given_up_on(void **state) {
+    (void)state;
+    int cells[3];
+    start_balancing_three_cells(cells);
+
+    // Too hot: the chips pause, their timers standing still. Our stops are
+    // lost for longer than the timers would have taken.
+    chain.hot = true;
+    memset(sm_request, 0, sizeof(sm_request));
+    chain.lose_bal_go = 1000;
+    ticks(20000 / TIMESTEP_PERIOD_MS);
+    // The stops keep coming as long as the chips say they are balancing
+    chain.lose_bal_go = 0;
+    ticks(2 * CYCLE);
+    // So when they cool down, nothing starts again
+    chain.hot = false;
+    ticks(CYCLE);
+    assert_int_equal(fets_on(), 0);
+    for(int p=0; p<NUM_MODULES; p++) {
+        for(int input=1; input<=BQ796XX_CELLS_PER_DEVICE; input++) {
+            assert_false(input_balancing(p, input));
+        }
+    }
+    assert_false(model.balancing_active);
+}
+
 static void test_a_chip_that_stops_answering_stops_the_balancing(void **state) {
     (void)state;
     int cells[3];
@@ -1369,6 +1637,12 @@ int main(void) {
         cmocka_unit_test_setup(test_no_cell_data_while_the_adc_has_none, setup),
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
         cmocka_unit_test_setup(test_very_low_cells_shut_the_chips_down, setup),
+        cmocka_unit_test_setup(test_a_chain_that_misses_the_wake_from_sleep_is_started_again_at_once, setup),
+        cmocka_unit_test_setup(test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate, setup),
+        cmocka_unit_test_setup(test_an_adc_that_stays_frozen_after_sleep_is_not_trusted, setup),
+        cmocka_unit_test_setup(test_very_low_cells_while_the_chain_wakes_still_shut_it_down, setup),
+        cmocka_unit_test_setup(test_a_thermistor_reference_that_is_off_makes_its_thermistors_faults, setup),
+        cmocka_unit_test_setup(test_a_negative_voltage_on_an_empty_input_is_flagged, setup),
         cmocka_unit_test_setup(test_switched_off_it_leaves_the_link_alone, setup),
         cmocka_unit_test_setup(test_nothing_balances_unasked, setup),
 #ifndef BQ796XX_TEST_REAL_BALANCING
@@ -1380,6 +1654,8 @@ int main(void) {
         cmocka_unit_test_setup(test_a_stop_the_chips_did_not_confirm_is_sent_again_before_sleep, setup),
         cmocka_unit_test_setup(test_balancing_is_off_before_the_chips_shut_down, setup),
         cmocka_unit_test_setup(test_a_lost_stop_is_sent_again, setup),
+        cmocka_unit_test_setup(test_a_lost_stop_that_cannot_be_checked_holds_the_readings_back, setup),
+        cmocka_unit_test_setup(test_a_chip_paused_for_heat_is_not_given_up_on, setup),
         cmocka_unit_test_setup(test_a_chip_that_stops_answering_stops_the_balancing, setup),
         cmocka_unit_test_setup(test_a_chain_out_of_reach_stops_on_its_own_timers, setup),
         cmocka_unit_test_setup(test_a_controller_that_stops_leaves_it_to_the_timers, setup),

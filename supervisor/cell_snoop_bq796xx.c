@@ -89,7 +89,7 @@ static void take_reply(cell_snoop_t *snoop, const bq796xx_response_t *reply) {
             // Never zero or one: those mean "no cell" in the checks (a
             // reading below 2mV is no cell either way)
             snoop->pending_mV[physical_index] = (mV == 0 || mV == 1) ? -1 : mV;
-        } else if(mV == CELL_MV_NOT_READ || mV > BQ796XX_ABSENT_INPUT_MAX_mV) {
+        } else if(mV == CELL_MV_NOT_READ || bq796xx_input_has_voltage(mV)) {
             // A cell (or nothing known) on the input the map can't describe
             ok = false;
         }

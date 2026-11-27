@@ -15,6 +15,7 @@
 #include "pico/stdlib.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Pack profile settings
@@ -288,9 +289,21 @@ static bool read_cells(bms_model_t *model) {
 
     uint32_t cell_presence_mask[] = CELL_PRESENCE_MASK;
     bmb3y_diagnostics_t *diag = &model->bmb_diag;
-    bool not_converted = false;
     uint64_t absent_data = 0;
     bool absent_ok = true;
+
+    // A cell the ADC hasn't delivered (just started, or stopped) fails the
+    // whole read, before anything is stored or any check is cleared
+    for(int position=0; position<NUM_MODULES; position++) {
+        for(int input=1; input<=BQ796XX_MAPPED_INPUTS; input++) {
+            int physical_index = bq796xx_physical_index(position, input);
+            if(bmb3y_logical_index(cell_presence_mask, physical_index) >= 0 &&
+                    be16(&replies[position].data[2 * (BQ796XX_CELLS_PER_DEVICE - input)]) == BQ796XX_ADC_NOT_READ) {
+                count_bms_event(ERR_BMB_READ_ERROR, 0x0600000000000000 | ((uint64_t)position << 8) | (uint64_t)input);
+                return false;
+            }
+        }
+    }
 
     for(int position=0; position<NUM_MODULES; position++) {
         const uint8_t *data = replies[position].data;
@@ -304,7 +317,7 @@ static bool read_cells(bms_model_t *model) {
 
             if(physical_index >= 0) {
                 uint32_t bit = bmb3y_presence_bit(physical_index);
-                if(mV != CELL_MV_NOT_READ && mV > BQ796XX_ABSENT_INPUT_MAX_mV) {
+                if(bq796xx_input_has_voltage(mV)) {
                     diag->observed_presence_mask[bmb3y_presence_word(physical_index)] |= bit;
                 } else {
                     diag->observed_presence_mask[bmb3y_presence_word(physical_index)] &= ~bit;
@@ -313,15 +326,10 @@ static bool read_cells(bms_model_t *model) {
 
             if(logical_index < 0) {
                 // No cell here according to the profile: it must read as empty
-                if(mV != CELL_MV_NOT_READ && mV > BQ796XX_ABSENT_INPUT_MAX_mV) {
+                if(bq796xx_input_has_voltage(mV)) {
                     absent_ok = false;
                     absent_data = ((uint64_t)position << 24) | ((uint64_t)input << 16) | (uint16_t)mV;
                 }
-                continue;
-            }
-            if(mV == CELL_MV_NOT_READ) {
-                // The ADC hasn't delivered yet (just started, or stopped)
-                not_converted = true;
                 continue;
             }
 
@@ -333,11 +341,6 @@ static bool read_cells(bms_model_t *model) {
         }
     }
     confirm(absent_ok, ERR_ABSENT_CHANNEL_VOLTAGE, absent_data);
-
-    if(not_converted) {
-        count_bms_event(ERR_BMB_READ_ERROR, 0x0600000000000000);
-        return false;
-    }
 
     // Compare what has a cell with what the profile says
     diag->presence_millis = millis();
@@ -372,18 +375,35 @@ static bool read_thermistors(bms_model_t *model) {
     if(!read_all(BQ796XX_REG_TSREF_HI, 2 + 2 * BQ796XX_GPIOS_PER_DEVICE, 0x0200000000000000)) {
         return false;
     }
+    // Inputs the ADC hasn't delivered fail the read: that is no news about
+    // the thermistors
+    for(int position=0; position<NUM_MODULES; position++) {
+        const uint8_t *data = replies[position].data;
+        for(int gpio=0; gpio<=BQ796XX_GPIOS_PER_DEVICE; gpio++) {
+            bool listed = gpio == 0 || bq796xx_thermistor_index(THERMISTOR_PRESENCE_BY_MODULE, position, gpio) >= 0;
+            if(listed && be16(&data[2 * gpio]) == BQ796XX_ADC_NOT_READ) {
+                count_bms_event(ERR_BMB_READ_ERROR, 0x0400000000000000 | ((uint64_t)position << 8) | (uint64_t)gpio);
+                return false;
+            }
+        }
+    }
+
     for(int position=0; position<NUM_MODULES; position++) {
         const uint8_t *data = replies[position].data;
         int16_t tsref = be16(&data[0]);
+        // A reference that is off or broken makes every thermistor on the
+        // chip a fault, whatever its divider happens to read
+        bool tsref_ok = tsref >= BQ796XX_TSREF_MIN_RAW && tsref <= BQ796XX_TSREF_MAX_RAW;
         for(int gpio=1; gpio<=BQ796XX_GPIOS_PER_DEVICE; gpio++) {
             float ratio = bq796xx_ntc_ratio(be16(&data[2 * gpio]), tsref);
-            gpio_ratio_e4[position][gpio - 1] = (int16_t)(ratio * 10000.0f);
+            float ratio_e4 = ratio * 10000.0f;
+            gpio_ratio_e4[position][gpio - 1] = (int16_t)(ratio_e4 > 30000.0f ? 30000.0f : ratio_e4 < -30000.0f ? -30000.0f : ratio_e4);
 
             int index = bq796xx_thermistor_index(THERMISTOR_PRESENCE_BY_MODULE, position, gpio);
             if(index < 0) {
                 continue;
             }
-            bool valid = bq796xx_ntc_ratio_valid(ratio);
+            bool valid = tsref_ok && bq796xx_ntc_ratio_valid(ratio);
             store_thermistor_temperature(model, (uint8_t)index, valid ? bq796xx_ntc_ratio_to_dC(ratio) : 0, valid);
         }
     }
@@ -396,11 +416,13 @@ static bool read_die_temperatures(bms_model_t *model) {
         return false;
     }
     for(int position=0; position<NUM_MODULES; position++) {
-        int16_t raw = be16(replies[position].data);
-        if(raw == BQ796XX_ADC_NOT_READ) {
+        if(be16(replies[position].data) == BQ796XX_ADC_NOT_READ) {
+            count_bms_event(ERR_BMB_READ_ERROR, 0x0300000000000000 | ((uint64_t)position << 8));
             return false;
         }
-        store_bmb_die_temperature(model, (uint8_t)position, bq796xx_dietemp_to_dC(raw));
+    }
+    for(int position=0; position<NUM_MODULES; position++) {
+        store_bmb_die_temperature(model, (uint8_t)position, bq796xx_dietemp_to_dC(be16(replies[position].data)));
     }
     model->bmb_die_temperatures_millis = millis();
     return true;
@@ -491,12 +513,13 @@ static void balance_send(const uint16_t inputs[NUM_MODULES]) {
     balance.starts++;
 }
 
-// Disarm every input of every chip
+// Disarm every input of every chip (broadcast, so it also reaches a chip that
+// has lost its place in the stack)
 static void balance_send_stop(void) {
     const uint8_t zeros[8] = {0};
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CB_CELL16_CTRL, zeros, 8);
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CB_CELL8_CTRL, zeros, 8);
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_BAL_CTRL2, BALANCE_START);
+    bq796xx_write(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CB_CELL16_CTRL, zeros, 8);
+    bq796xx_write(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CB_CELL8_CTRL, zeros, 8);
+    bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_BAL_CTRL2, BALANCE_START);
     if(balance.armed || balance.may_run) {
         balance.settling = true;
         balance.stop_millis = millis();
@@ -506,12 +529,14 @@ static void balance_send_stop(void) {
     balance.stops++;
 }
 
-// Whether readings taken now are skewed by balancing
+// Whether readings taken now are skewed by balancing: while anything is armed,
+// until the chips have confirmed a stop (BAL_STAT, read the step after it),
+// and for BALANCE_SETTLE_MS after the last stop
 static bool balance_skews_readings(void) {
     if(balance.settling && millis() - balance.stop_millis >= BALANCE_SETTLE_MS) {
         balance.settling = false;
     }
-    return balance.armed || balance.settling;
+    return balance.armed || balance.may_run || balance.settling;
 }
 
 // The chips have been reset or shut down, which leaves nothing armed
@@ -583,11 +608,14 @@ static void balance_check(void) {
     }
 
     bool running = false;
+    bool paused = false;
     bool refused = false;
     for(int position=0; position<NUM_MODULES; position++) {
         uint8_t status = replies[position].data[0];
         balance.status[position] = status;
         running = running || (status & BQ796XX_BAL_STAT_CB_RUN);
+        paused = paused || ((status & BQ796XX_BAL_STAT_CB_RUN) &&
+            (status & (BQ796XX_BAL_STAT_CB_INPAUSE | BQ796XX_BAL_STAT_OT_PAUSE_DET)));
         refused = refused || (balance.inputs[position] && (status & BQ796XX_BAL_STAT_INVALID_CBCONF));
     }
     balance.status_valid = true;
@@ -607,8 +635,10 @@ static void balance_check(void) {
     if(!running) {
         balance.may_run = false;
         balance.warned_still_running = false;
-    } else if(timers_over) {
-        // The timers ended long ago, so the flag doesn't mean what we take it to
+    } else if(timers_over && !paused) {
+        // The timers ended long ago, so the flag doesn't mean what we take it
+        // to. (Not so for a chip paused for heat: its timers stand still, and
+        // it would start again once it cools.)
         if(!balance.warned_still_running) {
             warning_printf("BQ796xx: a chip still reports balancing %ds after it was stopped\n",
                 (int)((millis() - balance.armed_millis) / 1000));
@@ -623,17 +653,44 @@ static void balance_check(void) {
 }
 
 // Wake the chips we put to sleep. A SLEEP to ACTIVE tone keeps their
-// addresses and settings, but the link needs its dummy frames again and the
-// ADC has stopped.
-static void wake_from_sleep(void) {
+// addresses and settings, but the link needs its dummy frames again. The ADC
+// was frozen in SLEEP and carries on by itself, reading wrong until the level
+// shifters have settled; it is started afresh once they have.
+//
+// True if every chip then says its ADC runs. Its result registers kept their
+// values through SLEEP, so a chip whose ADC didn't restart would go on
+// answering with old readings, with nothing in them to show it.
+static bool wake_from_sleep(void) {
     static bq796xx_reply_t dummy[NUM_MODULES];
-    const uint8_t zero = 0;
+    const uint8_t zeros[8] = {0};
+    uint32_t tone_us = bq796xx_phy_now_us();
     bq796xx_phy_send_tone(true, BQ796XX_TONE_SLEEP_TO_ACTIVE);
     // Up to 230us per device to pass the tone on
     sleep_us(250 * NUM_MODULES);
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_OTP_ECC_DATAIN1, &zero, 1);
-    bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_OTP_ECC_DATAIN1, 1, dummy, NUM_MODULES);
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_OTP_ECC_DATAIN1, zeros, 8);
+    bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_OTP_ECC_DATAIN1, 8, dummy, NUM_MODULES);
+    // The top chip entered ACTIVE last
+    uint32_t settle_us = 250 * NUM_MODULES + BQ796XX_AFE_SETTLE_US + 500;
+    uint32_t since_us = bq796xx_phy_now_us() - tone_us;
+    if(since_us < settle_us) {
+        sleep_us(settle_us - since_us);
+    }
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+
+    if(!read_all(BQ796XX_REG_DEV_STAT, 1, 0x0800000000000000)) {
+        return false;
+    }
+    uint32_t stopped = 0;
+    for(int position=0; position<NUM_MODULES; position++) {
+        if(!(replies[position].data[0] & BQ796XX_DEV_STAT_MAIN_RUN)) {
+            stopped |= 1u << position;
+        }
+    }
+    if(stopped) {
+        count_bms_event(ERR_BMB_READ_ERROR, 0x0900000000000000 | stopped);
+        return false;
+    }
+    return true;
 }
 
 void bq796xx_tick(bms_model_t *model) {
@@ -644,7 +701,12 @@ void bq796xx_tick(bms_model_t *model) {
     if(bmb3y_should_stop(model)) {
         // Cells too low to keep feeding the chips: shut them down and stay
         // quiet (the stale cell voltages raise their own fault)
-        if(link.state == LINK_UP || link.state == LINK_ASLEEP) {
+        if(link.state == LINK_WAKING && timestep() - link.wake_timestep < WAKE_WAIT_STEPS) {
+            // Woken a moment ago: they can't hear us until the tone has
+            // passed up the chain
+            return;
+        }
+        if(link.state != LINK_SHUTDOWN) {
             if(link.state == LINK_ASLEEP) {
                 wake_from_sleep();
             }
@@ -652,8 +714,12 @@ void bq796xx_tick(bms_model_t *model) {
             balance_send_stop();
             bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE, 0, BQ796XX_REG_CONTROL1,
                 direction_bits() | BQ796XX_CONTROL1_GOTO_SHUTDOWN);
-        }
-        if(link.state != LINK_SHUTDOWN) {
+            if(BQ796XX_REVERSE && link.state != LINK_UP && link.state != LINK_ASLEEP) {
+                // Chips that were reset (woken, or lost) still face the other
+                // way, and only take this request type from our end
+                bq796xx_write_byte(BQ796XX_REQ_BROADCAST_WRITE_REVERSE, 0, BQ796XX_REG_CONTROL1,
+                    BQ796XX_CONTROL1_DIR_SEL | BQ796XX_CONTROL1_GOTO_SHUTDOWN);
+            }
             balance_hold(model, false);
             balance_forget(model);
         }
@@ -667,7 +733,14 @@ void bq796xx_tick(bms_model_t *model) {
         info_printf("BQ796xx entering slow mode\n");
         model->cell_voltage_slow_mode = true;
     }
-    int period_mask = model->cell_voltage_slow_mode ? slow_period_mask : 0x3f;
+    // The chips sleep between slow cycles only while slow mode is still
+    // wanted and the chain is well. Wanted no more, the next cycle starts at
+    // once (slow mode itself ends on its fresh readings); a cycle that failed,
+    // or a chain that is down, is dealt with at the fast rate, long before
+    // the slow-mode readings go stale.
+    bool slow_cycles = want_slow && model->cell_voltage_slow_mode && link.failed_cycles == 0 &&
+        (link.state == LINK_UP || link.state == LINK_ASLEEP);
+    int period_mask = slow_cycles ? slow_period_mask : 0x3f;
 
     int step = (int)((timestep() + (uint32_t)link.timestep_offset) & (uint32_t)period_mask);
     if(period_mask != link.period_mask) {
@@ -710,8 +783,13 @@ void bq796xx_tick(bms_model_t *model) {
             link.wake_timestep = timestep();
             link.state = LINK_WAKING;
         } else if(link.state == LINK_ASLEEP) {
-            wake_from_sleep();
-            link.state = LINK_UP;
+            if(wake_from_sleep()) {
+                link.state = LINK_UP;
+            } else {
+                // Start them afresh: a wake tone resets the chips, ADC and all
+                error_printf("BQ796xx: the chain didn't come back from sleep, starting it again\n");
+                link.state = LINK_DOWN;
+            }
         }
         return;
     }
@@ -742,8 +820,8 @@ void bq796xx_tick(bms_model_t *model) {
             }
         } else {
             link.failed_cycles = 0;
-            if(model->cell_voltage_slow_mode && !want_slow) {
-                // Leave slow mode on fresh readings only
+            if(model->cell_voltage_slow_mode && !want_slow && !model->balancing_active) {
+                // Leave slow mode on fresh readings only (stored this cycle)
                 model->cell_voltage_slow_mode = false;
                 info_printf("BQ796xx exiting slow mode\n");
             }
@@ -752,7 +830,7 @@ void bq796xx_tick(bms_model_t *model) {
         balance_step(model);
     } else if(step == STEP_BALANCE_CHECK) {
         balance_check();
-    } else if(step == STEP_SLEEP && model->cell_voltage_slow_mode) {
+    } else if(step == STEP_SLEEP && slow_cycles) {
         if(balance.may_run) {
             // Balancing carries on in SLEEP. The state machine asks for
             // nothing in slow mode, so this is only for a stop that couldn't
@@ -771,9 +849,16 @@ void bq796xx_link_reset(void) {
     balance_forget(NULL);
 }
 
+// Whether the chips may hear a stop: anything but asleep or shut down by us.
+// (With the cycle off, the console may have started them by hand.)
+static bool chain_may_hear(void) {
+    return link.state != LINK_ASLEEP && link.state != LINK_SHUTDOWN;
+}
+
 void bq796xx_balancing_halt(bms_model_t *model) {
     balance_hold(model, false);
-    if(link.state == LINK_UP && (balance.armed || balance.may_run)) {
+    if(chain_may_hear()) {
+        // Whether we think anything is armed or not: `bq w` may have armed it
         balance_send_stop();
     }
     model->balancing_active = false;
@@ -783,8 +868,7 @@ void bq796xx_balancing_enable(bms_model_t *model, bool enable) {
     balance.enabled = enable;
     if(!enable) {
         balance_hold(model, true);
-        if(link.state == LINK_UP) {
-            // Whether we think anything is armed or not
+        if(chain_may_hear()) {
             balance_send_stop();
         }
     }
@@ -893,14 +977,14 @@ void bq796xx_print_temperatures(const bms_model_t *model) {
             }
             if(bq796xx_ntc_ratio_valid(ratio)) {
                 int dC = bq796xx_ntc_ratio_to_dC(ratio);
-                len += snprintf(&line[len], sizeof(line) - (size_t)len, " %d=%d.%dC(%d%%%s)", gpio,
-                    dC / 10, dC < 0 ? -dC % 10 : dC % 10, (int)(ratio * 100.0f), listed);
+                len += snprintf(&line[len], sizeof(line) - (size_t)len, " %d=%s%d.%dC(%d%%%s)", gpio,
+                    dC < 0 ? "-" : "", abs(dC) / 10, abs(dC) % 10, (int)(ratio * 100.0f), listed);
             } else {
                 len += snprintf(&line[len], sizeof(line) - (size_t)len, " %d=--(%d%%%s)", gpio, (int)(ratio * 100.0f), listed);
             }
         }
         int die = model->bmb_die_temperatures_raw_dC[position];
-        snprintf(&line[len], sizeof(line) - (size_t)len, " die=%d.%dC", die / 10, die < 0 ? -die % 10 : die % 10);
+        snprintf(&line[len], sizeof(line) - (size_t)len, " die=%s%d.%dC", die < 0 ? "-" : "", abs(die) / 10, abs(die) % 10);
         info_printf("%s\n", line);
     }
 }

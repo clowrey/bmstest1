@@ -68,6 +68,17 @@
 // Main ADC: go, continuous
 #define BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS 0x06
 
+#define BQ796XX_DEV_STAT_MAIN_RUN       0x01 // the Main ADC is running
+
+// The level shifters settle this long after the chip enters ACTIVE mode (from
+// SLEEP or SHUTDOWN); cell readings taken sooner are off (tAFE_SETTLE, 4ms)
+#define BQ796XX_AFE_SETTLE_US           4000
+
+// TSREF, the thermistors' 5V reference, as the raw TSREF register: anything
+// outside 4.5-5.5V means the reference is off or broken
+#define BQ796XX_TSREF_MIN_RAW           26542
+#define BQ796XX_TSREF_MAX_RAW           32441
+
 // --- Cell balancing (datasheet SLUSE81F, 7.3.3 and 7.5.4.7) ---
 //
 // Each input has a FET across it, in series with the board's resistors. A

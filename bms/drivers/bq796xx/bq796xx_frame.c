@@ -134,6 +134,19 @@ static bool frame_byte(bq796xx_line_t *line, uint8_t byte, bool start_of_frame) 
     if(start_of_frame && line->frame_len >= 1 && line->frame_len <= 3 && !(line->frame[0] & 0x80)) {
         line->fault_marks++;
         start_of_frame = false;
+    } else if(start_of_frame && line->frame_len > 3 && !(byte & 0x80)) {
+        // A command always starts with its top bit set, so this is a fault
+        // mark on a response's device address, and the byte before it was
+        // that response's first. We were out of step (a damaged frame before
+        // it): start again from there rather than lose this response too.
+        line->fault_marks++;
+        if(!line->out_of_step) {
+            line->frames_bad++;
+        }
+        line->frame[0] = line->frame[line->frame_len - 1];
+        line->frame_len = 1;
+        line->out_of_step = false;
+        start_of_frame = false;
     }
     if(start_of_frame && line->frame_len > 0) {
         // A new frame starts here, so whatever we were collecting never completed

@@ -3,6 +3,7 @@
 
 #include "app/bms.h"
 #include "app/model.h"
+#include "drivers/isospi/isospi_polarity.h"
 #include "sys/logging/logging.h"
 
 #include "pico/stdlib.h"
@@ -69,8 +70,10 @@ static const char *cli_config(char *name, char *value) {
         } else if(strcmp(name, "tonepitch") == 0 && v >= 2 && v <= 63) {
             c->tone_pitch_slots = (uint8_t)v;
         } else if(strcmp(name, "txinv") == 0) {
-            // A reversed pair is reversed both ways
-            c->tx_inverted = v != 0;
+            // A pair reversed (from what this build expects) is reversed both
+            // ways. The snooper already applies the build's ISOSPI_INVERT to
+            // what it hears; the transmitter doesn't.
+            c->tx_inverted = (v != 0) != (ISOSPI_INVERT != 0);
             c->rx_inverted = v != 0;
         } else if(strcmp(name, "rxinv") == 0) {
             c->rx_inverted = v != 0;
@@ -258,10 +261,12 @@ const char *bq796xx_cli(char *args) {
             print_reply(&replies[i]);
         }
         return NULL;
-    } else if(strcmp(cmd, "cells") == 0) {
-        return cli_cells(num_words >= 2 ? (int)strtol(words[1], NULL, 0) : 8);
-    } else if(strcmp(cmd, "id") == 0) {
-        return cli_id(num_words >= 2 ? (int)strtol(words[1], NULL, 0) : 8);
+    } else if(strcmp(cmd, "cells") == 0 || strcmp(cmd, "id") == 0) {
+        long devices = num_words >= 2 ? strtol(words[1], NULL, 0) : 8;
+        if(devices < 1 || devices > BQ796XX_MAX_DEVICES) {
+            return "bq cells|id: 1-16 devices";
+        }
+        return strcmp(cmd, "cells") == 0 ? cli_cells((int)devices) : cli_id((int)devices);
     } else if(strcmp(cmd, "listen") == 0 && num_words == 2) {
         long ms = strtol(words[1], NULL, 0);
         if(ms < 1 || ms > 1000) {

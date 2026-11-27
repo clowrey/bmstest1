@@ -9,9 +9,16 @@
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "pico/stdlib.h"
 
 #include <string.h>
+
+#if defined(ISOSPI_LISTEN_ONLY) && ISOSPI_LISTEN_ONLY
+// That build is for listening beside another master; this driver starts the
+// chain itself (wake tones and all) and has no listen-only mode
+#error "ISOSPI_LISTEN_ONLY is for the Tesla BMB driver; the BQ796xx driver always transmits"
+#endif
 
 #define TX_PIO ISOSPI_MASTER_PIO
 #define TX_SM 0
@@ -136,21 +143,31 @@ static void transmit(void) {
     channel_config_set_read_increment(&config, true);
     channel_config_set_write_increment(&config, false);
     channel_config_set_dreq(&config, pio_get_dreq(TX_PIO, TX_SM, true));
+    // The state machine sits stalled from the last transmission. Its stall
+    // flag is cleared once the first word is in, and the DMA keeps the FIFO
+    // filled from then on (a word lasts 16 slots), so the flag only sets
+    // again once the last word is used up, however late we look for it.
+    // Interrupts are held off for the moment that takes, so that an
+    // interrupt can't push the clearing past the end of the transmission.
+    const uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + TX_SM);
+    uint32_t irq_state = save_and_disable_interrupts();
     dma_channel_configure((uint)tx_dma, &config, &TX_PIO->txf[TX_SM], words, num_words, true);
+    while(pio_sm_is_tx_fifo_empty(TX_PIO, TX_SM) && dma_channel_is_busy((uint)tx_dma)) {
+        tight_loop_contents();
+    }
+    TX_PIO->fdebug = stall;
+    restore_interrupts(irq_state);
 
     // Twice the time it should take, plus a margin
     uint64_t expected_us = (uint64_t)num_words * SLOTS_PER_WORD * bq796xx_phy_config.slot_ns_x16 / 16000;
     absolute_time_t deadline = make_timeout_time_us(2 * expected_us + 500);
 
-    const uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + TX_SM);
     while(dma_channel_is_busy((uint)tx_dma) || !pio_sm_is_tx_fifo_empty(TX_PIO, TX_SM)) {
         if(time_reached(deadline)) {
             dma_channel_abort((uint)tx_dma);
             break;
         }
     }
-    // The FIFO is empty; the stall flag sets once the last word is used up
-    TX_PIO->fdebug = stall;
     while(!(TX_PIO->fdebug & stall) && !time_reached(deadline)) {
         tight_loop_contents();
     }

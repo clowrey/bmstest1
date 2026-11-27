@@ -28,6 +28,12 @@ _Static_assert(BQ796XX_MAPPED_INPUTS == BQ796XX_CELLS_PER_DEVICE - 1, "one input
 // way. A real cell is far above this, a dead one still has to be in the map.
 #define BQ796XX_ABSENT_INPUT_MAX_mV 1000
 
+// Whether an input reads like a cell (or anything else that shouldn't be on an
+// empty one), either way round; an input the ADC hasn't read counts as nothing
+static inline bool bq796xx_input_has_voltage(int16_t mV) {
+    return mV != CELL_MV_NOT_READ && (mV > BQ796XX_ABSENT_INPUT_MAX_mV || mV < -BQ796XX_ABSENT_INPUT_MAX_mV);
+}
+
 // Channel of a device input (1-16), or -1 for the unmapped sixteenth
 static inline int bq796xx_physical_index(int position, int input) {
     if(input < 1 || input > BQ796XX_MAPPED_INPUTS) {
