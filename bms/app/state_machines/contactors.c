@@ -376,10 +376,12 @@ bool confirm_contactors_staying_closed(const bms_model_t *model) {
 
 #if IS_BMS_BOARD(REV1)
 // Raise an event if the F4 fuse voltage drop is too high (ie, fuse blown).
+// Not with the FC+ contactor in place of the F4 jumper: F4 isn't in the path.
 static void check_fuse(bms_model_t *model) {
     contactors_sm_t *contactor_sm = &(model->contactor_sm);
 
-    bool can_check = contactor_sm->state == CONTACTORS_STATE_CLOSED
+    bool can_check = !IS_FC_POS_CONTACTOR()
+        && contactor_sm->state == CONTACTORS_STATE_CLOSED
         && state_timeout((sm_t*)contactor_sm, 2000)
         && millis_recent_enough(model->high_voltages.fuse_drop_millis, CONTACTOR_VOLTAGE_STALE_THRESHOLD_MS);
 

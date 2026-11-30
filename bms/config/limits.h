@@ -83,6 +83,25 @@ _Static_assert(NUM_THERMISTORS <= 32, "thermistor_fault_mask() has a bit per the
 #endif
 #define IS_PRECHARGE_ON_NEGATIVE() (PRECHARGE_ON_NEGATIVE)
 
+// Output on the FC port without the F4 jumper. In the reference wiring a jumper
+// on the pack's F4 fuse feeds the FC port's positive from Link+, and the FC+
+// contactor is unused. A pack without that jumper sets FC_POS_CONTACTOR to 1 in
+// its profile: the FC+ contactor (GPIO16, its coil wired to the board's FC+
+// channel) then connects the FC port, closing and opening with Link+ (so it is
+// closed for the precharge, through the PTC on the negative side). The F4 drop
+// check is skipped, as there is no F4 in the path. Needs the precharge on the
+// negative side, where GPIO16 is otherwise unused.
+#ifndef FC_POS_CONTACTOR
+#define FC_POS_CONTACTOR 0
+#endif
+#if FC_POS_CONTACTOR != 0 && FC_POS_CONTACTOR != 1
+#error "FC_POS_CONTACTOR must be 0 or 1"
+#endif
+#if FC_POS_CONTACTOR && !PRECHARGE_ON_NEGATIVE
+#error "FC_POS_CONTACTOR needs PRECHARGE_ON_NEGATIVE: otherwise GPIO16 drives the precharge"
+#endif
+#define IS_FC_POS_CONTACTOR() (FC_POS_CONTACTOR)
+
 // Isolation monitor (app/isolation.h)
 #define ISOLATION_DIVIDER_BOTTOM_OHMS 24000.0f // bottom resistor of each HV divider
 #define ISOLATION_RESISTANCE_CAP_OHMS 100e6f   // report at most 100 Mohm

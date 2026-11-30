@@ -76,6 +76,45 @@ target_include_directories(test_contactors_rev1_pos_pre PRIVATE
 
 add_test(NAME test_contactors_rev1_pos_pre COMMAND ${MEMORY_CHECK} test_contactors_rev1_pos_pre)
 
+# Rev1 with the FC+ contactor in place of the F4 jumper (FC-port output)
+add_executable(test_contactors_rev1_fc_pos
+    test_contactors.c
+    ../bms/sys/events/events.c
+    ../bms/app/state_machines/contactors.c
+    ../bms/shared/cell_map.c
+    ../bms/app/state_machines/base.c
+)
+bms_use_board(test_contactors_rev1_fc_pos rev1)
+target_compile_definitions(test_contactors_rev1_fc_pos PRIVATE FC_POS_CONTACTOR=1)
+target_link_libraries(test_contactors_rev1_fc_pos PRIVATE cmocka)
+target_include_directories(test_contactors_rev1_fc_pos PRIVATE
+    ${cmocka_SOURCE_DIR}/include
+    include
+    ../bms
+)
+add_test(NAME test_contactors_rev1_fc_pos COMMAND ${MEMORY_CHECK} test_contactors_rev1_fc_pos)
+
+# The contactor driver's coil outputs, without and with the FC+ contactor
+foreach(fc_pos 0 1)
+    set(t test_contactor_driver)
+    if(fc_pos)
+        set(t test_contactor_driver_fc_pos)
+    endif()
+    add_executable(${t}
+        test_contactor_driver.c
+        ../bms/drivers/contactors/contactors.c
+    )
+    bms_use_board(${t} rev1)
+    target_compile_definitions(${t} PRIVATE FC_POS_CONTACTOR=${fc_pos})
+    target_link_libraries(${t} PRIVATE cmocka)
+    target_include_directories(${t} PRIVATE
+        ${cmocka_SOURCE_DIR}/include
+        include
+        ../bms
+    )
+    add_test(NAME ${t} COMMAND ${MEMORY_CHECK} ${t})
+endforeach()
+
 add_executable(test_low_voltage
     test_low_voltage.c
     physical_model.c

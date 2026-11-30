@@ -560,6 +560,21 @@ static void test_link_within_tolerance_stays_closed(void **state) {
     assert_int_equal(model.contactor_sm.state, CONTACTORS_STATE_CLOSED);
 }
 
+#if IS_FC_POS_CONTACTOR()
+// With the FC+ contactor in place of the F4 jumper, F4 isn't in the path and
+// its drop reading means nothing: no event, the contactors stay closed
+static void test_fuse_drop_ignored_with_fc_pos_contactor(void **state) {
+    (void) state;
+    bms_model_t model = {0};
+    closed_test_setup(&model);
+    tick_closed(&model, 2500);
+
+    model.high_voltages.fuse_drop = 50.0f;
+    tick_closed(&model, FUSE_DROP_FAULT_DELAY_MS + 1000);
+    assert_int_equal(get_event_level(ERR_FUSE_VOLTAGE_DROP_HIGH), LEVEL_NONE);
+    assert_int_equal(model.contactor_sm.state, CONTACTORS_STATE_CLOSED);
+}
+#else
 static void test_fuse_drop_sustained_is_fatal(void **state) {
     (void) state;
     bms_model_t model = {0};
@@ -666,6 +681,7 @@ static void test_fuse_drop_cleared_when_contactors_open(void **state) {
     }
     assert_int_equal(get_event_level(ERR_FUSE_VOLTAGE_DROP_HIGH), LEVEL_NONE);
 }
+#endif // IS_FC_POS_CONTACTOR()
 #endif
 
 static void test_pos_weld_failure_detection(void **state) {
@@ -1454,11 +1470,15 @@ int main(void) {
         cmocka_unit_test(test_precharge_failure_link_voltage),
         cmocka_unit_test(test_link_mismatch_opens_contactors),
         cmocka_unit_test(test_link_within_tolerance_stays_closed),
+#if IS_FC_POS_CONTACTOR()
+        cmocka_unit_test(test_fuse_drop_ignored_with_fc_pos_contactor),
+#else
         cmocka_unit_test(test_fuse_drop_sustained_is_fatal),
         cmocka_unit_test(test_fuse_drop_spikes_are_not_fatal),
         cmocka_unit_test(test_fuse_drop_without_current_is_fatal),
         cmocka_unit_test(test_fuse_drop_frozen_reading_is_not_fatal),
         cmocka_unit_test(test_fuse_drop_cleared_when_contactors_open),
+#endif
 #endif
         cmocka_unit_test(test_pos_weld_failure_detection),
         cmocka_unit_test(test_open_request_from_closed),
