@@ -164,9 +164,13 @@ static struct {
     // to ACTIVE (as the pack's do: a corrected OTP bit and comm bits, 0x30)
     uint8_t fault_summary[NUM_MODULES];
     uint8_t flags_on_wake;
+    // The customer CRC: what the chip computes (GPIO_CONF changes it) and what
+    // it expects (CUST_CRC_HI/LO). While they differ FAULT_OTP[CUST_CRC] is set.
+    uint16_t crc_rslt[NUM_MODULES], cust_crc[NUM_MODULES];
+    uint8_t fault_otp[NUM_MODULES];
 
     // What the driver did
-    int fault_resets;
+    int fault_resets, crc_writes;
     int cell_reads_with_flags; // cell reads answered while a chip had a flag set (marked responses)
     int wake_tones, sleep_to_active_tones, sleeps, shutdowns, commands;
     int commands_while_not_ready;
@@ -194,6 +198,21 @@ static void chain_reset_chips(void) {
     memset(chain.fet_armed, 0, sizeof(chain.fet_armed));
     memset(chain.cb_refused, 0, sizeof(chain.cb_refused));
     memset(chain.cb_started, 0, sizeof(chain.cb_started));
+    // A reset reloads OTP: computed and expected CRC agree
+    for(int p=0; p<NUM_MODULES; p++) {
+        chain.crc_rslt[p] = chain.cust_crc[p] = 0x31F3;
+    }
+    memset(chain.fault_otp, 0, sizeof(chain.fault_otp));
+}
+
+// The chips' background CRC check: a mismatch sets the flag again at once
+static void chain_check_crc(void) {
+    for(int p=0; p<NUM_MODULES; p++) {
+        if(chain.crc_rslt[p] != chain.cust_crc[p]) {
+            chain.fault_otp[p] |= BQ796XX_FAULT_OTP_CUST_CRC;
+            chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_OTP;
+        }
+    }
 }
 
 // Whether the profile has a cell on a chip's input
@@ -424,6 +443,13 @@ static uint8_t chip_register(int position, uint16_t reg) {
     if(reg == BQ796XX_REG_FAULT_SUMMARY) {
         return chain.fault_summary[position];
     }
+    if(reg == BQ796XX_REG_FAULT_OTP) {
+        return chain.fault_otp[position];
+    }
+    if(reg == BQ796XX_REG_CUST_CRC_RSLT_HI || reg == BQ796XX_REG_CUST_CRC_RSLT_HI + 1) {
+        put16(pair, (int16_t)chain.crc_rslt[position]);
+        return pair[reg - BQ796XX_REG_CUST_CRC_RSLT_HI];
+    }
     if(reg == BQ796XX_REG_DIR0_ADDR || reg == BQ796XX_REG_DIR1_ADDR) {
         return chain.address[position];
     }
@@ -540,6 +566,22 @@ static void chain_command(const uint8_t *frame, size_t len) {
                 cmd.len == 2 && cmd.data[0] == 0xFF && cmd.data[1] == 0xFF) {
             chain.fault_resets++;
             memset(chain.fault_summary, 0, sizeof(chain.fault_summary));
+            memset(chain.fault_otp, 0, sizeof(chain.fault_otp));
+            chain_check_crc();
+        } else if(cmd.reg == BQ796XX_REG_GPIO_CONF1) {
+            // In the customer OTP space: the computed CRC changes (to a
+            // different value on each chip, as the pack's did)
+            for(int p=0; p<NUM_MODULES; p++) {
+                chain.crc_rslt[p] = (uint16_t)(0x4A00 + p);
+            }
+            chain_check_crc();
+        } else if(cmd.reg == BQ796XX_REG_CUST_CRC_HI && cmd.type == BQ796XX_REQ_SINGLE_WRITE && cmd.len == 2) {
+            for(int p=0; p<NUM_MODULES; p++) {
+                if(chain.addressed[p] && chain.address[p] == cmd.dev) {
+                    chain.cust_crc[p] = (uint16_t)((cmd.data[0] << 8) | cmd.data[1]);
+                    chain.crc_writes++;
+                }
+            }
         } else if(cmd.reg == BQ796XX_REG_ADC_CTRL1) {
             if(chain.lose_adc_go > 0) {
                 chain.lose_adc_go--;
@@ -561,6 +603,8 @@ static void chain_command(const uint8_t *frame, size_t len) {
         return;
     }
     size_t count = (size_t)cmd.data[0] + 1;
+    // The CRC check runs in the background all the time
+    chain_check_crc();
     if(cmd.reg == BQ796XX_REG_VCELL16_HI) {
         for(int p=0; p<NUM_MODULES; p++) {
             if(chain.fault_summary[p]) {
@@ -955,12 +999,49 @@ static void test_flags_a_wake_sets_are_cleared_before_the_reads(void **state) {
     ticks(CYCLE);
     assert_true(model.cell_voltage_slow_mode);
 
+    // (the first cycle's reads come before the customer CRC is set)
+    chain.cell_reads_with_flags = 0;
     int tones = chain.sleep_to_active_tones, stored = cells_stored;
     ticks(3 * SLOW_CYCLE);
     assert_int_equal(chain.sleep_to_active_tones - tones, 3);
     assert_int_equal(cells_stored - stored, 3 * NUM_CELLS);
     assert_int_equal(chain.cell_reads_with_flags, 0);
     assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
+// bring_up's GPIO_CONF write changes each chip's customer CRC; each chip is
+// given the CRC it computed, so FAULT_OTP[CUST_CRC] goes for good instead of
+// marking every response
+static void test_each_chip_gets_its_customer_crc_after_bring_up(void **state) {
+    (void)state;
+    bring_up();
+    ticks(CYCLE);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(chain.cust_crc[p], chain.crc_rslt[p]);
+        assert_int_equal(chain.fault_otp[p], 0);
+    }
+    assert_int_equal(chain.crc_writes, NUM_MODULES);
+
+    chain.cell_reads_with_flags = 0;
+    ticks(4 * CYCLE);
+    assert_int_equal(chain.cell_reads_with_flags, 0);
+    assert_int_equal(chain.crc_writes, NUM_MODULES);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
+// A CRC that changes later, not after our own writes, is a real fault: it is
+// not taken over, and stays flagged
+static void test_a_customer_crc_change_later_is_not_taken_over(void **state) {
+    (void)state;
+    bring_up();
+    ticks(8 * CYCLE);
+    int writes = chain.crc_writes;
+
+    chain.crc_rslt[3] = 0x1111;
+    ticks(8 * CYCLE);
+    assert_int_equal(chain.crc_writes, writes);
+    assert_int_not_equal(chain.cust_crc[3], chain.crc_rslt[3]);
+    assert_true(chain.fault_otp[3] & BQ796XX_FAULT_OTP_CUST_CRC);
 }
 
 // A flag a chip sets while awake is found and cleared within a cycle, and is
@@ -1704,6 +1785,8 @@ int main(void) {
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
         cmocka_unit_test_setup(test_flags_a_wake_sets_are_cleared_before_the_reads, setup),
         cmocka_unit_test_setup(test_a_flag_set_while_awake_is_cleared_within_a_cycle, setup),
+        cmocka_unit_test_setup(test_each_chip_gets_its_customer_crc_after_bring_up, setup),
+        cmocka_unit_test_setup(test_a_customer_crc_change_later_is_not_taken_over, setup),
         cmocka_unit_test_setup(test_very_low_cells_shut_the_chips_down, setup),
         cmocka_unit_test_setup(test_a_chain_that_misses_the_wake_from_sleep_is_started_again_at_once, setup),
         cmocka_unit_test_setup(test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate, setup),

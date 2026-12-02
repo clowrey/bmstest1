@@ -13,6 +13,11 @@
 #define BQ796XX_REG_FAULT_MSK1          0x0016
 #define BQ796XX_REG_FAULT_MSK2          0x0017
 #define BQ796XX_REG_COMM_TIMEOUT_CONF   0x0019 // reset 0: no timeouts
+// The expected CRC of the customer OTP space (the registers above, GPIO_CONF
+// among them); CUST_CRC_LO follows. A write to a covered register must be
+// followed by a new value here, or FAULT_OTP[CUST_CRC] stays set (SLUSF21A
+// 6.3.6.4.4.1).
+#define BQ796XX_REG_CUST_CRC_HI         0x0036
 
 #define BQ796XX_REG_DIR0_ADDR           0x0306
 #define BQ796XX_REG_DIR1_ADDR           0x0307
@@ -36,11 +41,17 @@
 
 #define BQ796XX_REG_PARTID              0x0500 // 0x21 BQ79616, 0x01 BQ79614, 0x02 BQ79612, 0x04 BQ79656
 #define BQ796XX_REG_DIE_ID1             0x0501 // silicon revision
+#define BQ796XX_REG_CUST_CRC_RSLT_HI    0x050C // the CRC the chip computes; _LO follows
 #define BQ796XX_REG_ADC_STAT1           0x0527
 #define BQ796XX_REG_BAL_STAT            0x052B
 #define BQ796XX_REG_DEV_STAT            0x052C
 #define BQ796XX_REG_FAULT_SUMMARY       0x052D
+#define BQ796XX_FAULT_SUMMARY_OTP       0x20
+#define BQ796XX_FAULT_SUMMARY_COMM      0x10
 #define BQ796XX_REG_FAULT_COMM1         0x0530
+#define BQ796XX_REG_FAULT_COMM3         0x0532 // [FCOMM_DET] 0x08: a chip above has a fault
+#define BQ796XX_REG_FAULT_OTP           0x0535
+#define BQ796XX_FAULT_OTP_CUST_CRC      0x10 // CUST_CRC_HI/LO don't match CUST_CRC_RSLT
 #define BQ796XX_REG_FAULT_SYS           0x0536
 #define BQ796XX_REG_CB_COMPLETE1        0x0556 // inputs 16-9 done, then CB_COMPLETE2 for 8-1
 #define BQ796XX_REG_BAL_TIME            0x0558
