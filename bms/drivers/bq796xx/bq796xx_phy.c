@@ -283,6 +283,14 @@ bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len) {
     return false;
 }
 
+size_t bq796xx_phy_rx_since_reset(uint8_t *out, size_t max_len) {
+    size_t len = isosnoop_copy_since_flush(out, max_len);
+    for(size_t i=0; i<len; i++) {
+        out[i] = (uint8_t)((rx_polarity(out[i] >> 4) << 4) | rx_polarity(out[i] & 0xF));
+    }
+    return len;
+}
+
 size_t bq796xx_phy_rx_raw(uint8_t *out, size_t max_len) {
     size_t len = isosnoop_read(out, max_len);
     for(size_t i=0; i<len; i++) {

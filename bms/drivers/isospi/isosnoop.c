@@ -170,8 +170,25 @@ void isosnoop_print_buffer() {
     debug_printf("\n");
 }
 
+// Where the last flush left the reader: everything received since is still in
+// the ring (unless more than the ring's size came in)
+static uint32_t flush_addr;
+
 void isosnoop_flush() {
     last_write_addr = dma_chan->write_addr;
+    flush_addr = last_write_addr;
+}
+
+size_t isosnoop_copy_since_flush(uint8_t *out, size_t max_len) {
+    const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
+    uint32_t addr = flush_addr;
+    uint32_t write_addr = dma_chan->write_addr;
+    size_t len = 0;
+    while(addr != write_addr && len < max_len) {
+        out[len++] = (uint8_t)isospi_rx_polarity(*((uint8_t *)addr));
+        addr = (addr & ~mask) | ((addr + 1) & mask);
+    }
+    return len;
 }
 
 // The program autopushes with stall: a full RX FIFO stops it at its `in`

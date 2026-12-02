@@ -273,6 +273,23 @@ static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
                 (unsigned long)(after.bad_groups - before.bad_groups),
                 (unsigned long)(after.rx_stalls - before.rx_stalls), (unsigned long)took_us);
         }
+        // And the first few in full: every snooper byte of the transaction (two
+        // symbols each, as `bq raw` shows them), for replaying offline
+        static int short_reads_dumped;
+        if(short_reads_dumped < 4) {
+            short_reads_dumped++;
+            static uint8_t dump[4096];
+            size_t len = bq796xx_phy_rx_since_reset(dump, sizeof(dump));
+            for(size_t i=0; i<len; i+=64) {
+                char hex[129];
+                size_t pos = 0;
+                for(size_t j=i; j<len && j<i+64; j++) {
+                    pos += (size_t)snprintf(&hex[pos], sizeof(hex) - pos, "%02x", dump[j]);
+                }
+                warning_printf("BQ796xx dump %d %04u: %s\n", short_reads_dumped, (unsigned)i, hex);
+            }
+            warning_printf("BQ796xx dump %d: %u bytes\n", short_reads_dumped, (unsigned)len);
+        }
         return false;
     }
     return true;
