@@ -242,7 +242,12 @@ static uint8_t direction_bits(void) {
 // length. Leaves the replies in chain position order in `replies`.
 static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
     static bq796xx_reply_t raw[NUM_MODULES];
+    static int short_reads_logged;
+    bq796xx_phy_stats_t before, after;
+    bq796xx_phy_get_stats(&before);
+    uint32_t start_us = bq796xx_phy_now_us();
     int n = bq796xx_read(BQ796XX_REQ_STACK_READ, 0, reg, count, raw, NUM_MODULES);
+    uint32_t took_us = bq796xx_phy_now_us() - start_us;
 
     uint32_t seen = 0;
     for(int i=0; i<n; i++) {
@@ -255,9 +260,135 @@ static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
     }
     if(seen != (1u << NUM_MODULES) - 1) {
         count_bms_event(ERR_BMB_READ_ERROR, event_tag | ((uint64_t)reg << 16) | seen);
+        // What the receiver made of it, for finding where replies go missing
+        if(short_reads_logged < 40) {
+            short_reads_logged++;
+            bq796xx_phy_get_stats(&after);
+            warning_printf("BQ796xx short read: reg 0x%04x, %d replies (chips seen 0x%02lx), echo %s, %u other frames, "
+                "%lu bad frames, %lu byte errors, %lu odd groups, %lu receiver stalls, %lu us\n",
+                reg, n, (unsigned long)seen, bq796xx_last.echo ? "heard" : "NOT heard",
+                (unsigned)bq796xx_last.other_frames,
+                (unsigned long)(after.frames_bad - before.frames_bad),
+                (unsigned long)(after.byte_errors - before.byte_errors),
+                (unsigned long)(after.bad_groups - before.bad_groups),
+                (unsigned long)(after.rx_stalls - before.rx_stalls), (unsigned long)took_us);
+        }
+        // And the first few in full: every snooper byte of the transaction (two
+        // symbols each, as `bq raw` shows them), for replaying offline
+        static int short_reads_dumped;
+        if(short_reads_dumped < 4) {
+            short_reads_dumped++;
+            static uint8_t dump[4096];
+            size_t len = bq796xx_phy_rx_since_reset(dump, sizeof(dump));
+            for(size_t i=0; i<len; i+=64) {
+                char hex[129];
+                size_t pos = 0;
+                for(size_t j=i; j<len && j<i+64; j++) {
+                    pos += (size_t)snprintf(&hex[pos], sizeof(hex) - pos, "%02x", dump[j]);
+                }
+                warning_printf("BQ796xx dump %d %04u: %s\n", short_reads_dumped, (unsigned)i, hex);
+            }
+            warning_printf("BQ796xx dump %d: %u bytes\n", short_reads_dumped, (unsigned)len);
+        }
         return false;
     }
     return true;
+}
+
+// --- Fault flags ---
+//
+// With fault reporting on (DEV_CONF[FCOMM_EN], the reset default), a chip
+// with any fault flag set marks the address bytes of every response passing
+// through it, and the chips below it then flag FAULT_COMM3[FCOMM_DET]. The
+// frame layer copes with those marks, but now and then one costs a response:
+// on a pack in fast mode, 1.4 % of frames were damaged while the flags were
+// set, none with them cleared.
+//
+// The flag that was always set is our own doing: bring_up writes GPIO_CONF,
+// which is in the CRC-covered customer OTP space, and a chip flags
+// FAULT_OTP[CUST_CRC] until CUST_CRC_HI/LO matches the CRC it computes
+// (SLUSF21A 6.3.6.4.4.1: "the host must update a new CRC value"). So, once
+// after each bring_up, a chip showing CUST_CRC is given the CRC it computed.
+// Only then: a CRC that changes at any other time is a real fault, and is left
+// to show. The wakes also leave comm flags; they and anything else are logged
+// when new and cleared, every cycle and right after each wake from sleep.
+
+static void clear_faults(void) {
+    const uint8_t all[2] = {0xFF, 0xFF};
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_FAULT_RST1, all, sizeof(all));
+}
+
+// The summaries last logged, so a flag that comes back every wake is only
+// logged once
+static uint8_t logged_fault_summary[NUM_MODULES];
+// Cycles left in which a CUST_CRC flag is taken to be bring_up's writes
+static int crc_adopt_cycles;
+#define CRC_ADOPT_CYCLES 4
+
+// Gives each chip whose CUST_CRC is flagged the CRC it computed. False if a
+// read failed.
+static bool adopt_customer_crc(const uint8_t *summary) {
+    uint8_t otp[NUM_MODULES];
+    if(!read_all(BQ796XX_REG_FAULT_OTP, 1, 0x0B00000000000000)) {
+        return false;
+    }
+    for(int position=0; position<NUM_MODULES; position++) {
+        otp[position] = (summary[position] & BQ796XX_FAULT_SUMMARY_OTP) ? replies[position].data[0] : 0;
+    }
+    if(!read_all(BQ796XX_REG_CUST_CRC_RSLT_HI, 2, 0x0C00000000000000)) {
+        return false;
+    }
+    char text[NUM_MODULES * 10 + 1];
+    size_t pos = 0;
+    text[0] = 0;
+    for(int position=0; position<NUM_MODULES; position++) {
+        if(!(otp[position] & BQ796XX_FAULT_OTP_CUST_CRC)) {
+            continue;
+        }
+        bq796xx_write(BQ796XX_REQ_SINGLE_WRITE, (uint8_t)(BQ796XX_FIRST_ADDRESS + position),
+            BQ796XX_REG_CUST_CRC_HI, replies[position].data, 2);
+        pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %d:%02X%02X", position + 1,
+            replies[position].data[0], replies[position].data[1]);
+    }
+    if(pos) {
+        info_printf("BQ796xx customer CRC updated after configuration (chip:CRC):%s\n", text);
+    }
+    return true;
+}
+
+// Not part of the cycle's verdict: a failed read here is counted and left to
+// the next cycle
+static void check_faults(void) {
+    if(!read_all(BQ796XX_REG_FAULT_SUMMARY, 1, 0x0A00000000000000)) {
+        return;
+    }
+    uint8_t summary[NUM_MODULES];
+    bool any = false, new_flags = false, otp = false;
+    for(int position=0; position<NUM_MODULES; position++) {
+        summary[position] = replies[position].data[0];
+        any = any || summary[position] != 0;
+        otp = otp || (summary[position] & BQ796XX_FAULT_SUMMARY_OTP);
+        new_flags = new_flags || (summary[position] & ~logged_fault_summary[position]) != 0;
+    }
+    if(crc_adopt_cycles > 0) {
+        crc_adopt_cycles--;
+        if(otp && adopt_customer_crc(summary)) {
+            crc_adopt_cycles = 0;
+        }
+    }
+    if(!any) {
+        return;
+    }
+    if(new_flags) {
+        char text[NUM_MODULES * 3 + 1];
+        size_t pos = 0;
+        for(int position=0; position<NUM_MODULES; position++) {
+            logged_fault_summary[position] |= summary[position];
+            pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %02X", summary[position]);
+        }
+        info_printf("BQ796xx fault flags (FAULT_SUMMARY per chip, cleared):%s\n", text);
+    }
+    clear_faults();
 }
 
 // Address the chain and set it converting. True if every device answers.
@@ -273,11 +404,12 @@ static bool bring_up(void) {
     // running continuously. The reset flag every wake sets is cleared so that
     // a later reset shows.
     const uint8_t gpio_adc[4] = {0x12, 0x12, 0x12, 0x12};
-    const uint8_t clear_faults[2] = {0xFF, 0xFF};
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CONTROL2, BQ796XX_CONTROL2_TSREF_EN);
     bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_GPIO_CONF1, gpio_adc, sizeof(gpio_adc));
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_FAULT_RST1, clear_faults, sizeof(clear_faults));
+    clear_faults();
+    // GPIO_CONF changed the customer CRC: see "Fault flags"
+    crc_adopt_cycles = CRC_ADOPT_CYCLES;
     return true;
 }
 
@@ -676,6 +808,9 @@ static bool wake_from_sleep(void) {
         sleep_us(settle_us - since_us);
     }
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    // The flags the wake sets would mark this cycle's responses (see "Fault
+    // flags"): clear them before the reads
+    clear_faults();
 
     if(!read_all(BQ796XX_REG_DEV_STAT, 1, 0x0800000000000000)) {
         return false;
@@ -811,6 +946,9 @@ void bq796xx_tick(bms_model_t *model) {
     } else if(step == STEP_DIE_TEMPS) {
         if(!read_die_temperatures(model)) {
             link.cycle_failed = true;
+        }
+        if(!link.cycle_failed) {
+            check_faults();
         }
 
         if(link.cycle_failed) {

@@ -64,9 +64,14 @@ bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len);
 // The raw snooper bytes received since the last poll, reset or raw read (two
 // symbols per byte), bypassing the decoder: for looking at the waveform
 size_t bq796xx_phy_rx_raw(uint8_t *out, size_t max_len);
+// Everything received since the last rx_reset, as raw snooper bytes, without
+// consuming it: for dumping a transaction that went wrong
+size_t bq796xx_phy_rx_since_reset(uint8_t *out, size_t max_len);
 
 // What the receiver has seen since start-up (for the console)
 typedef struct {
     uint32_t bytes, byte_errors, bad_groups, tone_pulses, frames_ok, frames_bad, fault_marks;
+    uint32_t rx_stalls; // times the receiver stalled on a full FIFO (symbols lost)
+    uint32_t stale_reads; // ring bytes read before the DMA had written them
 } bq796xx_phy_stats_t;
 void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats);
