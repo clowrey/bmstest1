@@ -9,3 +9,7 @@ void isosnoop_print_buffer();
 // Copy out what has been received since the last read or flush (two symbols
 // per byte, first in the high nibble); returns the number of bytes
 size_t isosnoop_read(uint8_t *out, size_t max_len);
+// Whether the snooper has stalled on a full RX FIFO since the last call (the
+// DMA fell behind, so pulses on the line went unseen). Clears the flag.
+#include <stdbool.h>
+bool isosnoop_rx_stalled(void);

@@ -51,6 +51,8 @@ static size_t num_slots;
 static int tx_dma = -1;
 
 static bq796xx_line_t line;
+// Times the snooper stalled on a full RX FIFO (see isosnoop_rx_stalled)
+static uint32_t rx_stalls;
 // The second symbol of a snooper byte, when the first completed a frame
 static bool have_held_symbol;
 static uint8_t held_symbol;
@@ -233,6 +235,9 @@ uint32_t bq796xx_phy_now_us(void) {
 }
 
 void bq796xx_phy_rx_reset(void) {
+    if(isosnoop_rx_stalled()) {
+        rx_stalls++;
+    }
     isosnoop_flush();
     bq796xx_line_idle(&line);
     have_held_symbol = false;
@@ -255,6 +260,9 @@ static bool feed(uint8_t symbol, const uint8_t **frame, size_t *len) {
 }
 
 bool bq796xx_phy_rx_poll(const uint8_t **frame, size_t *len) {
+    if(isosnoop_rx_stalled()) {
+        rx_stalls++;
+    }
     if(have_held_symbol) {
         have_held_symbol = false;
         if(feed(held_symbol, frame, len)) {
@@ -291,4 +299,5 @@ void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats) {
     stats->frames_ok = line.frames_ok;
     stats->frames_bad = line.frames_bad;
     stats->fault_marks = line.fault_marks;
+    stats->rx_stalls = rx_stalls;
 }

@@ -47,6 +47,7 @@ static uint32_t now_us;
 void sleep_us(uint64_t us) { now_us += (uint32_t)us; }
 void sleep_ms(uint32_t ms) { now_us += ms * 1000; }
 uint32_t bq796xx_phy_now_us(void) { return now_us; }
+void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats) { memset(stats, 0, sizeof(*stats)); }
 uint32_t time_us_32(void) { return now_us; }
 
 bq796xx_phy_config_t bq796xx_phy_config;

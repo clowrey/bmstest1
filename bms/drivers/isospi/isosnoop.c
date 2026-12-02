@@ -174,6 +174,17 @@ void isosnoop_flush() {
     last_write_addr = dma_chan->write_addr;
 }
 
+// The program autopushes with stall: a full RX FIFO stops it at its `in`
+// while the line carries on. The PIO latches that in FDEBUG[RXSTALL].
+bool isosnoop_rx_stalled(void) {
+    const uint32_t bit = 1u << (PIO_FDEBUG_RXSTALL_LSB + ISOSNOOP_SM);
+    if(ISOSNOOP_PIO->fdebug & bit) {
+        ISOSNOOP_PIO->fdebug = bit; // write 1 to clear
+        return true;
+    }
+    return false;
+}
+
 size_t isosnoop_read(uint8_t *out, size_t max_len) {
     uint32_t write_addr = dma_chan->write_addr;
     size_t len = 0;

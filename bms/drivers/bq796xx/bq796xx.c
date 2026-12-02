@@ -242,7 +242,12 @@ static uint8_t direction_bits(void) {
 // length. Leaves the replies in chain position order in `replies`.
 static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
     static bq796xx_reply_t raw[NUM_MODULES];
+    static int short_reads_logged;
+    bq796xx_phy_stats_t before, after;
+    bq796xx_phy_get_stats(&before);
+    uint32_t start_us = bq796xx_phy_now_us();
     int n = bq796xx_read(BQ796XX_REQ_STACK_READ, 0, reg, count, raw, NUM_MODULES);
+    uint32_t took_us = bq796xx_phy_now_us() - start_us;
 
     uint32_t seen = 0;
     for(int i=0; i<n; i++) {
@@ -255,6 +260,19 @@ static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
     }
     if(seen != (1u << NUM_MODULES) - 1) {
         count_bms_event(ERR_BMB_READ_ERROR, event_tag | ((uint64_t)reg << 16) | seen);
+        // What the receiver made of it, for finding where replies go missing
+        if(short_reads_logged < 40) {
+            short_reads_logged++;
+            bq796xx_phy_get_stats(&after);
+            warning_printf("BQ796xx short read: reg 0x%04x, %d replies (chips seen 0x%02lx), echo %s, %u other frames, "
+                "%lu bad frames, %lu byte errors, %lu odd groups, %lu receiver stalls, %lu us\n",
+                reg, n, (unsigned long)seen, bq796xx_last.echo ? "heard" : "NOT heard",
+                (unsigned)bq796xx_last.other_frames,
+                (unsigned long)(after.frames_bad - before.frames_bad),
+                (unsigned long)(after.byte_errors - before.byte_errors),
+                (unsigned long)(after.bad_groups - before.bad_groups),
+                (unsigned long)(after.rx_stalls - before.rx_stalls), (unsigned long)took_us);
+        }
         return false;
     }
     return true;

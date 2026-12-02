@@ -319,10 +319,10 @@ const char *bq796xx_cli(char *args) {
     } else if(strcmp(cmd, "stat") == 0) {
         bq796xx_phy_stats_t s;
         bq796xx_phy_get_stats(&s);
-        info_printf("bq stat: %lu bytes (%lu with error flag), %lu frames ok, %lu bad, %lu tone pulses, %lu other groups, %lu fault marks\n",
+        info_printf("bq stat: %lu bytes (%lu with error flag), %lu frames ok, %lu bad, %lu tone pulses, %lu other groups, %lu fault marks, %lu receiver stalls\n",
             (unsigned long)s.bytes, (unsigned long)s.byte_errors, (unsigned long)s.frames_ok,
             (unsigned long)s.frames_bad, (unsigned long)s.tone_pulses, (unsigned long)s.bad_groups,
-            (unsigned long)s.fault_marks);
+            (unsigned long)s.fault_marks, (unsigned long)s.rx_stalls);
         return NULL;
     }
     return usage;
