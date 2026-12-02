@@ -170,6 +170,15 @@ static struct {
     // it expects (CUST_CRC_HI/LO). While they differ FAULT_OTP[CUST_CRC] is set.
     uint16_t crc_rslt[NUM_MODULES], cust_crc[NUM_MODULES];
     uint8_t fault_otp[NUM_MODULES];
+    // The cell filter: its cut-off (ADC_CONF1, customer OTP space), the
+    // LPF_VCELL_EN bit last written to ADC_CTRL1, and whether the running ADC
+    // filters, since when
+    uint8_t adc_conf1;
+    bool lpf_bit_written;
+    bool lpf_on;
+    millis_t adc_started_millis;
+    int lpf_restarts_without_stop; // a start with the filter while its bit was still set
+    int reads_before_lpf_settled;  // cell reads within 10 ms of a filtered start
 
     // What the driver did
     int fault_resets, crc_writes;
@@ -205,6 +214,9 @@ static void chain_reset_chips(void) {
         chain.crc_rslt[p] = chain.cust_crc[p] = 0x31F3;
     }
     memset(chain.fault_otp, 0, sizeof(chain.fault_otp));
+    chain.adc_conf1 = 0;
+    chain.lpf_bit_written = false;
+    chain.lpf_on = false;
 }
 
 // The chips' background CRC check: a mismatch sets the flag again at once
@@ -584,13 +596,29 @@ static void chain_command(const uint8_t *frame, size_t len) {
                     chain.crc_writes++;
                 }
             }
+        } else if(cmd.reg == BQ796XX_REG_ADC_CONF1) {
+            // Also in the customer OTP space
+            chain.adc_conf1 = cmd.data[0];
+            for(int p=0; p<NUM_MODULES; p++) {
+                chain.crc_rslt[p] = (uint16_t)(0x5B00 + p);
+            }
+            chain_check_crc();
         } else if(cmd.reg == BQ796XX_REG_ADC_CTRL1) {
             if(chain.lose_adc_go > 0) {
                 chain.lose_adc_go--;
-            } else if(cmd.data[0] & 0x04) {
-                chain_adc_start();
             } else {
-                chain_adc_stop();
+                bool lpf = (cmd.data[0] & BQ796XX_ADC_CTRL1_LPF_VCELL_EN) != 0;
+                if(cmd.data[0] & 0x04) {
+                    if(lpf && chain.lpf_bit_written) {
+                        chain.lpf_restarts_without_stop++;
+                    }
+                    chain.lpf_on = lpf;
+                    chain.adc_started_millis = millis();
+                    chain_adc_start();
+                } else {
+                    chain_adc_stop();
+                }
+                chain.lpf_bit_written = lpf;
             }
         }
         return;
@@ -608,6 +636,9 @@ static void chain_command(const uint8_t *frame, size_t len) {
     // The CRC check runs in the background all the time
     chain_check_crc();
     if(cmd.reg == BQ796XX_REG_VCELL16_HI) {
+        if(chain.adc_running && chain.lpf_on && millis() - chain.adc_started_millis < 10) {
+            chain.reads_before_lpf_settled++;
+        }
         for(int p=0; p<NUM_MODULES; p++) {
             if(chain.fault_summary[p]) {
                 chain.cell_reads_with_flags++;
@@ -750,6 +781,7 @@ static int setup(void **state) {
     model.system_sm.state = SYSTEM_STATE_OPERATING;
     chain_power_on();
     bq796xx_auto = true;
+    bq796xx_cell_filter = true;
     bq796xx_link_reset();
     bq796xx_balancing_enable(&model, true);
     cells_stored = thermistors_stored = dies_stored = 0;
@@ -1157,6 +1189,43 @@ static void test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate(void **s
     assert_true(millis() - model.cell_voltages_millis < BMB3Y_SLOW_MODE_PERIOD_MS + 2000);
 }
 
+// The cells are read through the chips' 53 Hz filter, started cleanly (its
+// bit written 0 before each start) and settled before each read, on the first
+// bring_up and after every wake from sleep. Its setting changes the customer
+// CRC like GPIO_CONF, and is taken over the same way.
+static void test_cells_are_read_through_the_53hz_filter(void **state) {
+    (void)state;
+    bring_up();
+    assert_int_equal(chain.adc_conf1, BQ796XX_ADC_CONF1_LPF_VCELL_53HZ);
+    assert_true(chain.lpf_on);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(chain.cust_crc[p], chain.crc_rslt[p]);
+        assert_int_equal(chain.fault_otp[p], 0);
+    }
+
+    enter_slow_mode();
+    int tones = chain.sleep_to_active_tones, stored = cells_stored;
+    ticks(3 * SLOW_CYCLE);
+    assert_int_equal(chain.sleep_to_active_tones - tones, 3);
+    assert_int_equal(cells_stored - stored, 3 * NUM_CELLS);
+    assert_true(chain.lpf_on);
+    assert_int_equal(chain.lpf_restarts_without_stop, 0);
+    assert_int_equal(chain.reads_before_lpf_settled, 0);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
+// Switched off from the console, the next start runs without it
+static void test_the_cell_filter_can_be_switched_off(void **state) {
+    (void)state;
+    bq796xx_cell_filter = false;
+    bring_up();
+    assert_false(chain.lpf_on);
+    enter_slow_mode();
+    ticks(SLOW_CYCLE);
+    assert_false(chain.lpf_on);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
 static void test_an_adc_that_stays_frozen_after_sleep_is_not_trusted(void **state) {
     (void)state;
     bring_up();
@@ -1168,7 +1237,8 @@ static void test_an_adc_that_stays_frozen_after_sleep_is_not_trusted(void **stat
     // readings from before the sleep, with nothing in them to show it.
     chain.cell_offset_mV = 60;
     chain.adc_stays_frozen = true;
-    chain.lose_adc_go = 1;
+    // (a start is two writes: stop, then go)
+    chain.lose_adc_go = 2;
     int tones = chain.wake_tones;
     ticks_until_stored_after(last_good, 2 * SLOW_CYCLE);
     // The first readings stored after the sleep are the cells as they are
@@ -1786,6 +1856,8 @@ int main(void) {
         cmocka_unit_test_setup(test_no_cell_data_while_the_adc_has_none, setup),
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
         cmocka_unit_test_setup(test_flags_a_wake_sets_are_cleared_before_the_reads, setup),
+        cmocka_unit_test_setup(test_cells_are_read_through_the_53hz_filter, setup),
+        cmocka_unit_test_setup(test_the_cell_filter_can_be_switched_off, setup),
         cmocka_unit_test_setup(test_a_flag_set_while_awake_is_cleared_within_a_cycle, setup),
         cmocka_unit_test_setup(test_each_chip_gets_its_customer_crc_after_bring_up, setup),
         cmocka_unit_test_setup(test_a_customer_crc_change_later_is_not_taken_over, setup),

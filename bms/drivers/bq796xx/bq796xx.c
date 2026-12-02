@@ -391,6 +391,30 @@ static void check_faults(void) {
     clear_faults();
 }
 
+// --- Cell filter ---
+//
+// Unfiltered, each cell reading is one conversion: on a pack, six quick reads
+// spread by 2 mV per cell (median), 4 mV at worst. With the filter on, a
+// reading is the average of about the last 19 ms. A start reaches the cells
+// one time step before they are read (after a wake from sleep too), and the
+// filter starts from its first conversion rather than from zero, so it has
+// settled by then.
+//
+// The datasheet (SLUSF21A 6.3.2.1.3.1) asks for LPF_VCELL_EN and MAIN_GO to be
+// written 0 before the ADC is started again with the filter on, or its filter
+// diagnostic can flag LPF_FAIL; so every start is a stop and a start.
+
+bool bq796xx_cell_filter = true;
+
+void bq796xx_start_adc(void) {
+    uint8_t go = BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS;
+    if(bq796xx_cell_filter) {
+        go |= BQ796XX_ADC_CTRL1_LPF_VCELL_EN;
+    }
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, 0);
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, go);
+}
+
 // Address the chain and set it converting. True if every device answers.
 static bool bring_up(void) {
     int n = bq796xx_address_chain(NUM_MODULES, BQ796XX_FIRST_ADDRESS, BQ796XX_REVERSE);
@@ -400,15 +424,16 @@ static bool bring_up(void) {
         return false;
     }
 
-    // The thermistor reference, every GPIO as an ADC input, and the cell ADC
-    // running continuously. The reset flag every wake sets is cleared so that
-    // a later reset shows.
+    // The thermistor reference, every GPIO as an ADC input, the cell filter's
+    // cut-off, and the cell ADC running continuously. The reset flag every
+    // wake sets is cleared so that a later reset shows.
     const uint8_t gpio_adc[4] = {0x12, 0x12, 0x12, 0x12};
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CONTROL2, BQ796XX_CONTROL2_TSREF_EN);
     bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_GPIO_CONF1, gpio_adc, sizeof(gpio_adc));
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CONF1, BQ796XX_ADC_CONF1_LPF_VCELL_53HZ);
+    bq796xx_start_adc();
     clear_faults();
-    // GPIO_CONF changed the customer CRC: see "Fault flags"
+    // GPIO_CONF and ADC_CONF1 changed the customer CRC: see "Fault flags"
     crc_adopt_cycles = CRC_ADOPT_CYCLES;
     return true;
 }
@@ -807,7 +832,7 @@ static bool wake_from_sleep(void) {
     if(since_us < settle_us) {
         sleep_us(settle_us - since_us);
     }
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    bq796xx_start_adc();
     // The flags the wake sets would mark this cycle's responses (see "Fault
     // flags"): clear them before the reads
     clear_faults();

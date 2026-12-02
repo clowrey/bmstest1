@@ -78,6 +78,13 @@
 
 // Main ADC: go, continuous
 #define BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS 0x06
+// The cells' post-ADC low-pass filter (SLUSF21A 6.3.2.1.1.3): single pole, on
+// every cell channel, cut-off from ADC_CONF1[LPF_VCELL]
+#define BQ796XX_ADC_CTRL1_LPF_VCELL_EN  0x08
+// ADC_CONF1[LPF_VCELL] = 53 Hz (a 19 ms average, settled within about 10 ms
+// of a start), the setting the datasheet's cell accuracy is given for.
+// AUX_SETTLE and LPF_BB stay at their reset 0.
+#define BQ796XX_ADC_CONF1_LPF_VCELL_53HZ 0x03
 
 #define BQ796XX_DEV_STAT_MAIN_RUN       0x01 // the Main ADC is running
 
