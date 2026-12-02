@@ -308,4 +308,5 @@ void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats) {
     stats->frames_bad = line.frames_bad;
     stats->fault_marks = line.fault_marks;
     stats->rx_stalls = rx_stalls;
+    stats->stale_reads = isosnoop_stale_reads();
 }

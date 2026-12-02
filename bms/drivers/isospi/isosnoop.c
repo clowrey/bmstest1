@@ -7,6 +7,7 @@
 
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "pico/time.h"
 
 #include <stdio.h>
 
@@ -202,16 +203,71 @@ bool isosnoop_rx_stalled(void) {
     return false;
 }
 
-size_t isosnoop_read(uint8_t *out, size_t max_len) {
-    uint32_t write_addr = dma_chan->write_addr;
-    size_t len = 0;
+// Reading right behind the DMA: on a pack, a reply the controller decoded as it
+// arrived was lost, while the same bytes dumped from the ring a moment later
+// decoded fine. So a byte read at the head of the ring can be one the DMA hasn't
+// finished writing yet. With isosnoop_lag the reader keeps HEAD_LAG bytes
+// behind the head while it is moving, and takes the rest once it has stood
+// still for HEAD_SETTLE_US (a burst has ended), so nothing waits for the next one.
+bool isosnoop_lag = false;
+#define HEAD_LAG 2
+#define HEAD_SETTLE_US 4
+static uint32_t head_addr, head_since_us;
 
-    while(last_write_addr != write_addr && len < max_len) {
-        out[len++] = (uint8_t)isospi_rx_polarity(*((uint8_t *)last_write_addr));
+// Recent reads, checked again once the DMA is well past them: a byte that has
+// changed since was read before it was written (a stale read)
+#define RECHECK_SLOTS 16
+#define RECHECK_DISTANCE 16
+static struct { uint32_t addr; uint8_t value; } recheck[RECHECK_SLOTS];
+static unsigned recheck_next;
+static uint32_t stale_reads;
+
+uint32_t isosnoop_stale_reads(void) {
+    return stale_reads;
+}
+
+static void recheck_reads(uint32_t write_addr) {
+    const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
+    for(unsigned i=0; i<RECHECK_SLOTS; i++) {
+        if(recheck[i].addr == 0) {
+            continue;
+        }
+        uint32_t ahead = (write_addr - recheck[i].addr) & mask;
+        if(ahead >= RECHECK_DISTANCE && ahead < (mask + 1) / 2) {
+            if(*((volatile uint8_t *)recheck[i].addr) != recheck[i].value) {
+                stale_reads++;
+            }
+            recheck[i].addr = 0;
+        }
+    }
+}
+
+size_t isosnoop_read(uint8_t *out, size_t max_len) {
+    const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
+    uint32_t write_addr = dma_chan->write_addr;
+    recheck_reads(write_addr);
+
+    size_t available = (write_addr - last_write_addr) & mask;
+    if(isosnoop_lag) {
+        uint32_t now = time_us_32();
+        if(write_addr != head_addr) {
+            head_addr = write_addr;
+            head_since_us = now;
+        }
+        if(now - head_since_us < HEAD_SETTLE_US) {
+            available = available > HEAD_LAG ? available - HEAD_LAG : 0;
+        }
+    }
+
+    size_t len = 0;
+    while(len < available && len < max_len) {
+        uint8_t raw = *((volatile uint8_t *)last_write_addr);
+        out[len++] = (uint8_t)isospi_rx_polarity(raw);
+        recheck[recheck_next].addr = last_write_addr;
+        recheck[recheck_next].value = raw;
+        recheck_next = (recheck_next + 1) % RECHECK_SLOTS;
         // Increment last_write_addr, wrapping within the (aligned) buffer
-        last_write_addr =
-            (last_write_addr & ~((1<<ISOSNOOP_BUFFER_BITS)-1))
-            | ((last_write_addr + 1) & ((1<<ISOSNOOP_BUFFER_BITS)-1));
+        last_write_addr = (last_write_addr & ~mask) | ((last_write_addr + 1) & mask);
     }
     return len;
 }

@@ -72,5 +72,6 @@ size_t bq796xx_phy_rx_since_reset(uint8_t *out, size_t max_len);
 typedef struct {
     uint32_t bytes, byte_errors, bad_groups, tone_pulses, frames_ok, frames_bad, fault_marks;
     uint32_t rx_stalls; // times the receiver stalled on a full FIFO (symbols lost)
+    uint32_t stale_reads; // ring bytes read before the DMA had written them
 } bq796xx_phy_stats_t;
 void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats);
