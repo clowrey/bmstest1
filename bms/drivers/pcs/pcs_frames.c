@@ -21,7 +21,7 @@ bool pcs_decode(pcs_state_t *pcs, uint32_t id, uint32_t dlc, const uint8_t *data
             return false;
         }
         pcs->ac_V = (float)(((b[1] << 8) | b[0]) & 0x3FFF) * 0.033f;
-        // (as the public sketch has it, shifts and all: not yet checked against a meter)
+        // (not yet checked against a meter)
         pcs->ac_A = (float)((((uint32_t)b[2] << 9) | b[1]) >> 7) * 0.1f;
         pcs->ac_kW = (float)b[3] * 0.1f;
         pcs->ac_limit_A = (float)(((b[5] << 8) | b[4]) & 0x3FF) * 0.1f;
@@ -41,6 +41,9 @@ bool pcs_decode(pcs_state_t *pcs, uint32_t id, uint32_t dlc, const uint8_t *data
         pcs->dcdc_A = (float)bits(b, 16, 12) * 0.1f;
         pcs->dcdc_max_A = (float)bits(b, 29, 12) * 0.1f;
         pcs->dcdc_enable_line = bits(b, 52, 1);
+        pcs->dcdc_precharge_retries = (uint8_t)bits(b, 41, 3);
+        pcs->dcdc_precharge_restarts = (uint8_t)bits(b, 56, 3);
+        pcs->dcdc_precharge_sub_state = (uint8_t)bits(b, 59, 5);
         pcs->dcdc_millis = now_millis;
         return true;
 

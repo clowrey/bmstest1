@@ -157,7 +157,7 @@ endif()
 option(BMS_PCS "Tesla PCS on its IPC CAN (experimental)" OFF)
 if(BMS_PCS)
     add_compile_definitions(BMS_PCS=1)
-    target_sources(bms PRIVATE bms/drivers/pcs/pcs.c bms/drivers/pcs/pcs_frames.c bms/drivers/pcs/pcs_merge.c)
+    target_sources(bms PRIVATE bms/drivers/pcs/pcs.c bms/drivers/pcs/pcs_frames.c bms/drivers/pcs/pcs_merge.c bms/drivers/pcs/pcs_tx.c)
     # Core 1 runs the PCS CAN loop from RAM and never uses flash
     target_compile_definitions(bms PRIVATE PICO_FLASH_ASSUME_CORE1_SAFE=1)
     message(STATUS "PCS: IPC CAN on")

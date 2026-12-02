@@ -1,5 +1,6 @@
 #include "pcs.h"
 #include "pcs_frames.h"
+#include "pcs_tx.h"
 
 #include "app/state_machines/system.h"
 #include "config/allocations.h"
@@ -11,10 +12,13 @@
 #include "hardware/irq.h"
 #include "hardware/sync.h"
 #include "pico/stdlib.h"
+#include "pico/time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static struct can2040 pcs_bus;
 
 // --- The IPC CAN ---
 //
@@ -24,7 +28,6 @@
 // bits included. On the board pin 5 is driven by core 1 as pin 6 AND our TX
 // (see pcs_merge.c), and can2040 listens to pin 5 too.
 
-static struct can2040 pcs_bus;
 static const uint32_t pcs_bitrate = 500000;
 
 // Frames from the interrupt to the main loop
@@ -54,8 +57,7 @@ static void pcs_can_irq(void) {
 //
 // PCS Enable wakes it; DCDC and Charge enable those stages in hardware (they
 // run only when also told to over the CAN). All off at boot and whenever the
-// BMS is in fault. Active high, 3.3 V (the public notes on the PCS say 5 V
-// logic: to be checked on the bench).
+// BMS is in fault. Active high, 3.3 V.
 
 static struct {
     bool enable, dcdc, charge;
@@ -65,6 +67,61 @@ static void put_lines(void) {
     gpio_put(PIN_PCS_ENABLE, lines.enable);
     gpio_put(PIN_PCS_DCDC, lines.dcdc);
     gpio_put(PIN_PCS_CHARGE, lines.charge);
+}
+
+// --- What we send ---
+//
+// In place of the HV controller: its control frame and the frames the
+// PCS expects alongside, every 10 ms from a timer (pcs_tx.c). The mode says
+// what it is asked for; the enable lines follow it (DC-DC hardware enable on
+// the CAN and the DCDC line agree, or the PCS flags a mismatch).
+//
+// Precharge: the PCS raises the HV bus from the 12 V side to the target (the
+// pack voltage). It is watched here: done once the PCS reports its precharge
+// active and the bus at 95 % of the target, given up (back to standby) on a
+// precharge fault or after PRECHARGE_TIMEOUT_MS. Closing the contactors after
+// it is up to whoever asked for it.
+
+#define PRECHARGE_TIMEOUT_MS 15000
+#define PRECHARGE_DONE_FRACTION 0.95f
+
+static volatile pcs_mode_t mode = PCS_MODE_OFF;
+static volatile float target_V, measured_V;
+static volatile uint32_t tx_slot, tx_frames, tx_full;
+static struct repeating_timer tx_timer;
+static bool tx_timer_on;
+static millis_t mode_millis;
+static bool precharge_done;
+static millis_t clear_until;  // asking the PCS to clear its faults until then
+
+static bool tx_tick(struct repeating_timer *t) {
+    (void)t;
+    pcs_frame_t frames[PCS_TX_MAX_PER_SLOT];
+    int n = pcs_tx_slot(tx_slot++, mode, target_V, measured_V, frames);
+    for(int i = 0; i < n; i++) {
+        struct can2040_msg m = {0};
+        m.id = frames[i].id;
+        m.dlc = frames[i].len;
+        memcpy(m.data, frames[i].data, frames[i].len);
+        if(can2040_transmit(&pcs_bus, &m) < 0) {
+            tx_full++;
+        } else {
+            tx_frames++;
+        }
+    }
+    return true;
+}
+
+static void stop_tx(void) {
+    if(tx_timer_on) {
+        cancel_repeating_timer(&tx_timer);
+        tx_timer_on = false;
+    }
+}
+
+static const char *mode_name(pcs_mode_t m) {
+    static const char *const names[] = {"off", "standby", "precharge", "support"};
+    return (unsigned)m < sizeof(names) / sizeof(names[0]) ? names[m] : "?";
 }
 
 // --- What the PCS sends ---
@@ -109,6 +166,25 @@ static void start_can(void);
 static void release_pins(void);
 static bool can_running;
 
+static void set_mode(pcs_mode_t m, float target) {
+    target_V = target;
+    mode = m;
+    mode_millis = millis();
+    precharge_done = false;
+    bool dcdc = m == PCS_MODE_PRECHARGE || m == PCS_MODE_SUPPORT;
+    lines.enable = m != PCS_MODE_OFF;
+    lines.dcdc = dcdc;
+    lines.charge = false;
+    put_lines();
+    if(m == PCS_MODE_OFF) {
+        stop_tx();
+    } else if(!tx_timer_on) {
+        tx_slot = 0;
+        tx_timer_on = add_repeating_timer_ms(-10, tx_tick, NULL, &tx_timer);
+    }
+    info_printf("PCS: mode %s%s\n", mode_name(m), m == PCS_MODE_PRECHARGE ? " (raising the HV bus)" : "");
+}
+
 void pcs_init(void) {
     gpio_init(PIN_PCS_ENABLE);
     gpio_init(PIN_PCS_DCDC);
@@ -128,10 +204,31 @@ void pcs_init(void) {
 }
 
 void pcs_tick(bms_model_t *model) {
-    if(model->system_sm.state == SYSTEM_STATE_FAULT && (lines.enable || lines.dcdc || lines.charge)) {
-        lines.enable = lines.dcdc = lines.charge = false;
-        put_lines();
-        info_printf("PCS: enable lines off (BMS fault)\n");
+    if(model->system_sm.state == SYSTEM_STATE_FAULT && (mode != PCS_MODE_OFF || lines.enable || lines.dcdc || lines.charge)) {
+        set_mode(PCS_MODE_OFF, 0.0f);
+        info_printf("PCS: off (BMS fault)\n");
+    }
+    // The PCS's own HV reading, echoed back to it
+    measured_V = millis_recent_enough(pcs.bus_millis, 500) ? pcs.bus_hv_V : 0.0f;
+    if(clear_until && (int32_t)(millis() - clear_until) >= 0) {
+        clear_until = 0;
+        pcs_tx_set_clear_faults(false);
+    }
+    if(mode == PCS_MODE_PRECHARGE) {
+        millis_t took = millis() - mode_millis;
+        if(pcs.dcdc_precharge_status == 2 && millis_recent_enough(pcs.dcdc_millis, 500)) {
+            error_printf("PCS: precharge faulted after %lu ms (bus %.1f V of %.1f V), back to standby\n",
+                (unsigned long)took, (double)measured_V, (double)target_V);
+            set_mode(PCS_MODE_STANDBY, target_V);
+        } else if(!precharge_done && pcs.dcdc_main_state == 3 && measured_V >= PRECHARGE_DONE_FRACTION * target_V) {
+            precharge_done = true;
+            info_printf("PCS: precharge done in %lu ms: bus %.1f V of %.1f V\n", (unsigned long)took,
+                (double)measured_V, (double)target_V);
+        } else if(!precharge_done && took > PRECHARGE_TIMEOUT_MS) {
+            error_printf("PCS: precharge timed out (bus %.1f V of %.1f V, DC-DC %s), back to standby\n",
+                (double)measured_V, (double)target_V, pcs_dcdc_state_name(pcs.dcdc_main_state));
+            set_mode(PCS_MODE_STANDBY, target_V);
+        }
     }
     // At most a queue's worth per tick
     for(int n = 0; n < RX_QUEUE && rx_tail != rx_head; n++) {
@@ -234,6 +331,9 @@ static void release_pins(void) {
 }
 
 static void stop_can(void) {
+    if(mode != PCS_MODE_OFF) {
+        set_mode(PCS_MODE_OFF, 0.0f);
+    }
     if(can_running) {
         pcs_merge_on = false;
         can2040_stop(&pcs_bus);
@@ -243,9 +343,8 @@ static void stop_can(void) {
     release_pins();
 }
 
-// The PCS's CAN controller must see its own bits on its RX (pin 5): the stock
-// controller's side returns the bus to it. Without that it goes bus-off every
-// 2.9 ms (see `pcs scope`). This copies pin 6 (its TX) onto pin 5 for `ms`,
+// The PCS's CAN controller must see its own bits on its RX (pin 5), or it goes
+// bus-off (see `pcs scope`). This copies pin 6 (its TX) onto pin 5 for `ms`,
 // from the CPU with interrupts off, and records pin 6's runs meanwhile: the
 // PCS then completes its frames (unacknowledged, so it repeats them), and the
 // runs can be decoded. CAN must be off.
@@ -348,16 +447,21 @@ static void print_status(void) {
     if(can_running) {
         can2040_get_statistics(&pcs_bus, &st);
     }
-    info_printf("pcs: IPC CAN %s\n", can_running ? "on (drives our TX pin)" : "off (pins released)");
+    info_printf("pcs: IPC CAN %s\n", can_running ? "on" : "off (pins released)");
+    info_printf("pcs: mode %s for %lu ms, target %.1f V, echoing %.1f V; sent %lu frames, %lu refused (queue full)%s\n",
+        mode_name(mode), (unsigned long)(millis() - mode_millis), (double)target_V, (double)measured_V,
+        (unsigned long)tx_frames, (unsigned long)tx_full, precharge_done ? ", precharge done" : "");
     millis_t now = millis();
     info_printf("pcs: enable %d, dcdc %d, charge %d; %lu frames, %d ids, %lu dropped, can rx %lu tx %lu parse errors %lu\n",
         lines.enable, lines.dcdc, lines.charge, (unsigned long)frames_total, num_seen,
         (unsigned long)rx_dropped, (unsigned long)st.rx_total, (unsigned long)st.tx_total,
         (unsigned long)st.parse_error);
     if(pcs.dcdc_millis) {
-        info_printf("pcs: DC-DC %s (sub %u), precharge %u, 12 V support %u, discharge %u%s, %.1f A (max %.1f), "
-            "its enable line %d (%lu ms ago)\n", pcs_dcdc_state_name(pcs.dcdc_main_state), pcs.dcdc_sub_state,
-            pcs.dcdc_precharge_status, pcs.dcdc_12v_support_status, pcs.dcdc_discharge_status,
+        info_printf("pcs: DC-DC %s (sub %u), precharge %u (sub %u, %u retries, %u restarts), 12 V support %u, "
+            "discharge %u%s, %.1f A (max %.1f), its enable line %d (%lu ms ago)\n",
+            pcs_dcdc_state_name(pcs.dcdc_main_state), pcs.dcdc_sub_state, pcs.dcdc_precharge_status,
+            pcs.dcdc_precharge_sub_state, pcs.dcdc_precharge_retries, pcs.dcdc_precharge_restarts,
+            pcs.dcdc_12v_support_status, pcs.dcdc_discharge_status,
             pcs.dcdc_faulted ? ", FAULTED" : "", (double)pcs.dcdc_A, (double)pcs.dcdc_max_A, pcs.dcdc_enable_line,
             (unsigned long)(now - pcs.dcdc_millis));
     }
@@ -390,7 +494,7 @@ static void print_status(void) {
             (unsigned long)pcs.info_pages);
     }
     if(pcs.alerts_millis) {
-        // Alert numbers as in the DBC's PCS_alertMatrix (a001-a089)
+        // Alerts a001-a089
         char text[160];
         size_t pos = 0;
         text[0] = 0;
@@ -424,7 +528,7 @@ static void print_frames(void) {
 
 const char *pcs_cli(char *args) {
     static const char usage[] =
-        "pcs [status] | frames (every id seen, last data) | probe (watch both IPC lines undriven) | scope (run lengths on RX) | can on|off | log on|off (print each frame) | "
+        "pcs [status] | mode off|standby|precharge [target V]|support | clear (its faults) | frames (every id seen, last data) | probe (watch both IPC lines undriven) | scope (run lengths on RX) | can on|off | log on|off (print each frame) | "
         "en|dcdc|chg 0|1 (drive the enable lines; dcdc and chg need en)";
     char *words[4];
     int num_words = 0;
@@ -445,6 +549,55 @@ const char *pcs_cli(char *args) {
     }
     if(strcmp(words[0], "scope") == 0) {
         scope_line();
+        return NULL;
+    }
+    if(strcmp(words[0], "clear") == 0) {
+        if(mode == PCS_MODE_OFF) {
+            return "pcs: only while sending (pcs mode standby)";
+        }
+        pcs_tx_set_clear_faults(true);
+        clear_until = millis() + 1000;
+        if(clear_until == 0) {
+            clear_until = 1;
+        }
+        info_printf("pcs: asking the PCS to clear its faults for 1 s\n");
+        return NULL;
+    }
+    if(strcmp(words[0], "mode") == 0 && num_words >= 2) {
+        pcs_mode_t m;
+        if(strcmp(words[1], "off") == 0) {
+            m = PCS_MODE_OFF;
+        } else if(strcmp(words[1], "standby") == 0) {
+            m = PCS_MODE_STANDBY;
+        } else if(strcmp(words[1], "precharge") == 0) {
+            m = PCS_MODE_PRECHARGE;
+        } else if(strcmp(words[1], "support") == 0) {
+            m = PCS_MODE_SUPPORT;
+        } else {
+            return "pcs mode off|standby|precharge [target V]|support";
+        }
+        if(m != PCS_MODE_OFF && !can_running) {
+            return "pcs: `pcs can on` first";
+        }
+        if(m != PCS_MODE_OFF && model.system_sm.state == SYSTEM_STATE_FAULT) {
+            return "pcs: not while the BMS is in fault";
+        }
+        // The target: given, or the pack's voltage
+        float target = target_V;
+        if(num_words >= 3) {
+            char *end;
+            target = strtof(words[2], &end);
+            if(end == words[2] || *end != 0) {
+                return "pcs mode precharge [target V]: the target must be a number";
+            }
+        } else if(millis_recent_enough(model.high_voltages.battery_millis, BATTERY_VOLTAGE_STALE_THRESHOLD_MS)) {
+            target = model.high_voltages.battery;
+        }
+        if(m == PCS_MODE_PRECHARGE && (target < 50.0f || target > 450.0f)) {
+            return "pcs: precharge target out of 50-450 V (no fresh pack voltage? give one)";
+        }
+        set_mode(m, target);
+        print_status();
         return NULL;
     }
     if(strcmp(words[0], "mirror") == 0) {

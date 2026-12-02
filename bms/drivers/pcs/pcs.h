@@ -1,14 +1,12 @@
 #pragma once
 
 // The Tesla Model 3/Y PCS (power conversion system: the on-board AC charger
-// and the HV to 12 V DC-DC) on its own private CAN, the IPC CAN, as the stock
-// HV controller drives it from the penthouse connector (BMS_PCS, rev1 boards,
-// jumpers JP30-JP35 fitted).
+// and the HV to 12 V DC-DC) on its own private CAN, the IPC CAN, from the
+// penthouse connector (BMS_PCS, rev1 boards, jumpers JP30-JP35 fitted).
 //
-// For now this listens, acknowledges and decodes, and the console can drive the
-// three enable lines. It sends no frames of its own on the IPC CAN: what the
-// stock controller sends to wake the DC-DC, precharge the HV bus or charge is
-// still to be captured from a stock controller.
+// It listens, acknowledges and decodes what the PCS sends; in the mode the
+// console sets (standby, precharge, support) it sends the PCS its control
+// frames (pcs_tx.c) and drives the enable lines to match.
 
 #include <stdbool.h>
 #include <stdint.h>

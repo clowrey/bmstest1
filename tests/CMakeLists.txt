@@ -664,6 +664,18 @@ target_include_directories(test_pcs_frames PRIVATE
 )
 add_test(NAME test_pcs_frames COMMAND ${MEMORY_CHECK} test_pcs_frames)
 
+# The frames we send the PCS (BMS_PCS)
+add_executable(test_pcs_tx
+    test_pcs_tx.c
+    ../bms/drivers/pcs/pcs_tx.c
+)
+target_link_libraries(test_pcs_tx PRIVATE cmocka)
+target_include_directories(test_pcs_tx PRIVATE
+    ${cmocka_SOURCE_DIR}/include
+    ../bms
+)
+add_test(NAME test_pcs_tx COMMAND ${MEMORY_CHECK} test_pcs_tx)
+
 # The BQ796xx read and balancing cycle against a simulated daisy chain, with
 # the board on either end of it. Once with a stand-in for the balancing state
 # machine that asks for what each test wants, once with the real one.

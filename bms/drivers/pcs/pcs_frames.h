@@ -1,12 +1,7 @@
 #pragma once
 
 // What the Tesla PCS sends on its IPC CAN, decoded. No hardware here, so the
-// host tests can check it against frames from public logs.
-//
-// Layouts: 0x264, 0x2C4 and the DC-DC current in 0x224 from the public sketch
-// in damienmaguire/Tesla-Model-3-Charger (MIT); 0x204, 0x224's states and
-// 0x3A4 from the community Model 3 DBC (onyx-m2-dbc), where the PCS sends the
-// same frames on the vehicle bus.
+// host tests can check it.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,6 +19,8 @@ typedef struct {
     uint8_t dcdc_discharge_status;
     uint8_t dcdc_main_state;        // see pcs_dcdc_state_name
     uint8_t dcdc_sub_state;
+    uint8_t dcdc_precharge_sub_state;   // its initial precharge: 10 is active
+    uint8_t dcdc_precharge_retries, dcdc_precharge_restarts;
     bool dcdc_faulted;
     bool dcdc_enable_line;          // the PCS's view of our DCDC line
     float dcdc_A, dcdc_max_A;

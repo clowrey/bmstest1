@@ -7,10 +7,10 @@
 
 // The IPC CAN is logic level: the PCS's CAN controller sends on J6 pin 6 and
 // listens on pin 5, and it must hear the whole bus there, its own bits
-// included (without that it goes bus-off every 2.9 ms). The stock HV
-// controller closes that loop; the rev1 board doesn't, so core 1 does: pin 5
-// = pin 6 AND can2040's TX (on GPIO32, test point TP23), over and over. can2040
-// reads pin 5 as its RX, so it hears the bus as the PCS does.
+// included, or it goes bus-off. The rev1 board has nothing that closes that
+// loop, so core 1 does: pin 5 = pin 6 AND can2040's TX (on GPIO32, test point
+// TP23), over and over. can2040 reads pin 5 as its RX, so it hears the bus as
+// the PCS does.
 //
 // Everything here runs from RAM and touches nothing but SIO, so flash writes
 // on core 0 don't need core 1 stopped (PICO_FLASH_ASSUME_CORE1_SAFE with
