@@ -7,6 +7,7 @@
 
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "pico/time.h"
 
 #include <stdio.h>
@@ -175,18 +176,26 @@ void isosnoop_print_buffer() {
 // the ring (unless more than the ring's size came in)
 static uint32_t flush_addr;
 
+static void forget_rechecks(void);
+
 void isosnoop_flush() {
     last_write_addr = dma_chan->write_addr;
     flush_addr = last_write_addr;
+    forget_rechecks();
 }
 
 size_t isosnoop_copy_since_flush(uint8_t *out, size_t max_len) {
     const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
     uint32_t addr = flush_addr;
+    if(addr == 0) {
+        return 0; // never flushed
+    }
     uint32_t write_addr = dma_chan->write_addr;
+    // The DMA's writes up to write_addr before the reads of them
+    __dmb();
     size_t len = 0;
     while(addr != write_addr && len < max_len) {
-        out[len++] = (uint8_t)isospi_rx_polarity(*((uint8_t *)addr));
+        out[len++] = (uint8_t)isospi_rx_polarity(*((volatile uint8_t *)addr));
         addr = (addr & ~mask) | ((addr + 1) & mask);
     }
     return len;
@@ -229,6 +238,18 @@ uint32_t isosnoop_stale_reads(void) {
     return stale_reads;
 }
 
+static void recheck_reads(uint32_t write_addr);
+
+// A flush starts a new transaction: the bytes read before it are checked
+// once more where they stand, then dropped, so none is compared with a later
+// lap of the ring
+static void forget_rechecks(void) {
+    recheck_reads(dma_chan->write_addr);
+    for(unsigned i=0; i<RECHECK_SLOTS; i++) {
+        recheck[i].addr = 0;
+    }
+}
+
 static void recheck_reads(uint32_t write_addr) {
     const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
     for(unsigned i=0; i<RECHECK_SLOTS; i++) {
@@ -248,6 +269,8 @@ static void recheck_reads(uint32_t write_addr) {
 size_t isosnoop_read(uint8_t *out, size_t max_len) {
     const uint32_t mask = (1u << ISOSNOOP_BUFFER_BITS) - 1;
     uint32_t write_addr = dma_chan->write_addr;
+    // The DMA's writes up to write_addr before the reads of them
+    __dmb();
     recheck_reads(write_addr);
 
     size_t available = (write_addr - last_write_addr) & mask;

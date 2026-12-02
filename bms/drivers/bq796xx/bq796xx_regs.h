@@ -46,13 +46,51 @@
 #define BQ796XX_REG_BAL_STAT            0x052B
 #define BQ796XX_REG_DEV_STAT            0x052C
 #define BQ796XX_REG_FAULT_SUMMARY       0x052D
+#define BQ796XX_FAULT_SUMMARY_PROT      0x80
+#define BQ796XX_FAULT_SUMMARY_COMP_ADC  0x40 // any FAULT_COMP_*, FAULT_COMP_MISC among them
 #define BQ796XX_FAULT_SUMMARY_OTP       0x20
 #define BQ796XX_FAULT_SUMMARY_COMM      0x10
+#define BQ796XX_FAULT_SUMMARY_OTUT      0x08
+#define BQ796XX_FAULT_SUMMARY_OVUV      0x04
+#define BQ796XX_FAULT_SUMMARY_SYS       0x02
+#define BQ796XX_FAULT_SUMMARY_PWR       0x01 // any of FAULT_PWR1-3
 #define BQ796XX_REG_FAULT_COMM1         0x0530
 #define BQ796XX_REG_FAULT_COMM3         0x0532 // [FCOMM_DET] 0x08: a chip above has a fault
-#define BQ796XX_REG_FAULT_OTP           0x0535
+#define BQ796XX_REG_FAULT_OTP           0x0535 // FAULT_SYS follows
+#define BQ796XX_FAULT_OTP_DED_DET       0x40 // a two-bit error in an OTP block: it wasn't loaded
+#define BQ796XX_FAULT_OTP_SEC_DET       0x20 // a one-bit error, corrected (the wakes set it)
 #define BQ796XX_FAULT_OTP_CUST_CRC      0x10 // CUST_CRC_HI/LO don't match CUST_CRC_RSLT
+#define BQ796XX_FAULT_OTP_FACT_CRC      0x08 // the factory registers changed
+#define BQ796XX_FAULT_OTP_CUSTLDERR     0x04 // these three: "must not be considered reliable"
+#define BQ796XX_FAULT_OTP_FACTLDERR     0x02
+#define BQ796XX_FAULT_OTP_GBLOVERR      0x01
 #define BQ796XX_REG_FAULT_SYS           0x0536
+#define BQ796XX_FAULT_SYS_LFO           0x80
+#define BQ796XX_FAULT_SYS_GPIO          0x20
+#define BQ796XX_FAULT_SYS_DRST          0x10
+#define BQ796XX_FAULT_SYS_CTL           0x08
+#define BQ796XX_FAULT_SYS_CTS           0x04
+#define BQ796XX_FAULT_SYS_TSHUT         0x02
+#define BQ796XX_FAULT_SYS_TWARN         0x01
+#define BQ796XX_REG_FAULT_COMP_MISC     0x0550
+#define BQ796XX_FAULT_COMP_MISC_ABORT   0x02
+#define BQ796XX_FAULT_COMP_MISC_LPF_FAIL 0x01 // the cell filter failed its own check
+#define BQ796XX_REG_FAULT_PWR1          0x0552 // FAULT_PWR2 and 3 follow
+#define BQ796XX_FAULT_PWR1_CVSS_OPEN    0x80
+#define BQ796XX_FAULT_PWR1_DVSS_OPEN    0x40
+#define BQ796XX_FAULT_PWR1_REFHM_OPEN   0x20 // the ADC reference's ground
+#define BQ796XX_FAULT_PWR1_CVDD_UV      0x10
+#define BQ796XX_FAULT_PWR1_CVDD_OV      0x08
+#define BQ796XX_FAULT_PWR1_DVDD_OV      0x04
+#define BQ796XX_FAULT_PWR1_AVDD_OSC     0x02 // "could trigger when transitioning from SLEEP to ACTIVE"
+#define BQ796XX_FAULT_PWR1_AVDD_OV      0x01
+#define BQ796XX_FAULT_PWR2_PWRBIST_FAIL 0x40
+#define BQ796XX_FAULT_PWR2_REFH_OSC     0x10 // the ADC reference
+#define BQ796XX_FAULT_PWR2_NEG5V_UV     0x08 // the ADC's charge pump
+#define BQ796XX_FAULT_PWR2_TSREF_OSC    0x04
+#define BQ796XX_FAULT_PWR2_TSREF_UV     0x02
+#define BQ796XX_FAULT_PWR2_TSREF_OV     0x01
+#define BQ796XX_FAULT_PWR3_AVDDUV_DRST  0x01
 #define BQ796XX_REG_CB_COMPLETE1        0x0556 // inputs 16-9 done, then CB_COMPLETE2 for 8-1
 #define BQ796XX_REG_BAL_TIME            0x0558
 #define BQ796XX_REG_VCELL16_HI          0x0568 // cell n at 0x0568 + 2 * (16 - n)
@@ -78,6 +116,10 @@
 
 // Main ADC: go, continuous
 #define BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS 0x06
+// Main ADC: go, stopped (MAIN_MODE 0b00). Writing MAIN_GO 0 does nothing: "0 =
+// Ready. Writing 0 has no effect" (SLUSF21A ADC_CTRL1), and continuous run
+// "stops if [MAIN_MODE1:0] = 0b00 and a GO is sent" (table 6-2).
+#define BQ796XX_ADC_CTRL1_MAIN_STOP     0x04
 // The cells' post-ADC low-pass filter (SLUSF21A 6.3.2.1.1.3): single pole, on
 // every cell channel, cut-off from ADC_CONF1[LPF_VCELL]
 #define BQ796XX_ADC_CTRL1_LPF_VCELL_EN  0x08
@@ -91,6 +133,16 @@
 // The level shifters settle this long after the chip enters ACTIVE mode (from
 // SLEEP or SHUTDOWN); cell readings taken sooner are off (tAFE_SETTLE, 4ms)
 #define BQ796XX_AFE_SETTLE_US           4000
+// A SLEEP to ACTIVE tone takes this long to pass one chip on: up to 230us from
+// the end of the tone it hears to the start of the one it sends
+// (tSU(SLP2ACT)), plus that tone itself, 30 pulses of up to 15us
+// (nSLPtoACT, tCOMTONE)
+#define BQ796XX_SLP2ACT_HOP_US          700
+// After CONTROL2[TSREF_EN]: "user shall wait 1.35ms before sending the next
+// command" (SLUSF21A 6.3.1.6)
+#define BQ796XX_TSREF_START_US          1350
+// A customer CRC check takes up to 175us (tCRC_CUST)
+#define BQ796XX_CRC_CHECK_US            250
 
 // TSREF, the thermistors' 5V reference, as the raw TSREF register: anything
 // outside 4.5-5.5V means the reference is off or broken
