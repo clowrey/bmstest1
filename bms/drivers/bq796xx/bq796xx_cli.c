@@ -60,7 +60,11 @@ static bool parse_target(const char *word, bool is_read, bq796xx_req_t *type, ui
 static const char *cli_config(char *name, char *value) {
     bq796xx_phy_config_t *c = &bq796xx_phy_config;
     if(name && value) {
-        long v = strtol(value, NULL, 0);
+        char *end;
+        long v = strtol(value, &end, 0);
+        if(end == value || *end != 0) {
+            return "bq cfg: the value must be a number";
+        }
         if(strcmp(name, "slot") == 0 && v >= 1600 && v <= 16000) {
             c->slot_ns_x16 = (uint16_t)v;
             bq796xx_phy_update_timing();
@@ -82,13 +86,16 @@ static const char *cli_config(char *name, char *value) {
             c->hold_data = v != 0;
         } else if(strcmp(name, "lag") == 0) {
             isosnoop_lag = v != 0;
+        } else if(strcmp(name, "lpf") == 0) {
+            // From the next ADC start: `bq noise`, a wake, or a fresh start
+            bq796xx_cell_filter = v != 0;
         } else {
-            return "bq cfg: slot 1600-16000 (1/16 ns), pitch 26-63, tonehalf 1-16, tonepitch 2-63, txinv 0|1, rxinv 0|1, hold 0|1, lag 0|1";
+            return "bq cfg: slot 1600-16000 (1/16 ns), pitch 26-63, tonehalf 1-16, tonepitch 2-63, txinv 0|1, rxinv 0|1, hold 0|1, lag 0|1, lpf 0|1";
         }
     }
-    info_printf("bq cfg: slot %u (%.1f ns), pitch %u, tonehalf %u, tonepitch %u, txinv %d, rxinv %d, hold %d, lag %d\n",
+    info_printf("bq cfg: slot %u (%.1f ns), pitch %u, tonehalf %u, tonepitch %u, txinv %d, rxinv %d, hold %d, lag %d, lpf %d\n",
         c->slot_ns_x16, (double)c->slot_ns_x16 / 16.0, c->byte_pitch_slots, c->tone_half_slots,
-        c->tone_pitch_slots, c->tx_inverted, c->rx_inverted, c->hold_data, isosnoop_lag);
+        c->tone_pitch_slots, c->tx_inverted, c->rx_inverted, c->hold_data, isosnoop_lag, bq796xx_cell_filter);
     return NULL;
 }
 
@@ -112,11 +119,20 @@ static void cli_listen(uint32_t ms) {
     info_printf("bq: %d frames heard\n", frames);
 }
 
+// Commands that start the ADC and read on their own: not while the cycle does
+// (they would restart its ADC under it, and hold up the main loop)
+static const char *needs_auto_off(void) {
+    return bq796xx_auto ? "bq: the automatic cycle is on: `bq auto 0` first" : NULL;
+}
+
 static const char *cli_cells(int devices) {
     static bq796xx_reply_t replies[BQ796XX_MAX_DEVICES];
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
-    // Eight round robins of 192us, and the settling time after a wake
-    sleep_ms(6);
+    if(needs_auto_off()) {
+        return needs_auto_off();
+    }
+    bq796xx_start_adc();
+    // The settling time after a wake, and the cell filter's (as the cycle)
+    sleep_ms(20);
     int n = bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_VCELL16_HI,
         2 * BQ796XX_CELLS_PER_DEVICE, replies, devices);
     print_outcome(n);
@@ -142,6 +158,114 @@ static const char *cli_cells(int devices) {
         }
         info_printf("bq dev %u cells 1-16 mV:%s | sum %ld mV\n", r->dev, text, sum_mV);
     }
+    return NULL;
+}
+
+// Spreads are kept in 1/100 mV
+static int compare_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+// Starts the ADC (with the filter as `bq cfg lpf` says), reads every cell
+// `reads` times 20 ms apart, and prints how far each input's readings spread
+// (highest - lowest). Inputs below 0.5 V (no cell) are left out.
+static const char *cli_noise(int reads, int devices) {
+    static bq796xx_reply_t replies[BQ796XX_MAX_DEVICES];
+    static int16_t lo[BQ796XX_MAX_DEVICES][BQ796XX_CELLS_PER_DEVICE];
+    static int16_t hi[BQ796XX_MAX_DEVICES][BQ796XX_CELLS_PER_DEVICE];
+    static int spreads[BQ796XX_MAX_DEVICES * BQ796XX_CELLS_PER_DEVICE];
+    const int16_t min_raw = (int16_t)(500000.0f / BQ796XX_VCELL_UV_PER_LSB);
+    if(needs_auto_off()) {
+        return needs_auto_off();
+    }
+    for(int d=0; d<BQ796XX_MAX_DEVICES; d++) {
+        for(int c=0; c<BQ796XX_CELLS_PER_DEVICE; c++) {
+            lo[d][c] = INT16_MAX;
+            hi[d][c] = INT16_MIN;
+        }
+    }
+
+    bq796xx_start_adc();
+    int good = 0;
+    for(int k=0; k<reads; k++) {
+        sleep_ms(20);
+        int n = bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_VCELL16_HI,
+            2 * BQ796XX_CELLS_PER_DEVICE, replies, devices);
+        // Every chip once, by its address (the top answers first; chip 1 is
+        // the lowest address)
+        int first = 255;
+        for(int i=0; i<n; i++) {
+            first = replies[i].dev < first ? replies[i].dev : first;
+        }
+        uint32_t seen = 0;
+        for(int i=0; i<n; i++) {
+            int position = (int)replies[i].dev - first;
+            if(position >= 0 && position < devices && replies[i].reg == BQ796XX_REG_VCELL16_HI &&
+                    replies[i].len == 2 * BQ796XX_CELLS_PER_DEVICE) {
+                seen |= 1u << position;
+            }
+        }
+        if(n != devices || seen != (1u << devices) - 1) {
+            continue;
+        }
+        good++;
+        for(int i=0; i<n; i++) {
+            int position = (int)replies[i].dev - first;
+            for(int c=0; c<BQ796XX_CELLS_PER_DEVICE; c++) {
+                int16_t raw = be16(&replies[i].data[2 * c]);
+                if(raw < lo[position][c]) lo[position][c] = raw;
+                if(raw > hi[position][c]) hi[position][c] = raw;
+            }
+        }
+    }
+    if(good < 2) {
+        info_printf("bq noise: only %d complete reads of %d\n", good, reads);
+        return NULL;
+    }
+
+    int total = 0, worst = -1, worst_dev = 0, worst_input = 0;
+    long sum = 0;
+    for(int i=0; i<devices; i++) {
+        int count = 0, dev_worst = -1, dev_worst_input = 0;
+        int *dev_spreads = &spreads[total];
+        for(int c=0; c<BQ796XX_CELLS_PER_DEVICE; c++) {
+            if(lo[i][c] < min_raw || lo[i][c] == BQ796XX_ADC_NOT_READ) {
+                continue;
+            }
+            // Cell 16 comes first in the data
+            int input = BQ796XX_CELLS_PER_DEVICE - c;
+            int s = (int)((float)(hi[i][c] - lo[i][c]) * BQ796XX_VCELL_UV_PER_LSB / 10.0f + 0.5f);
+            dev_spreads[count++] = s;
+            sum += s;
+            if(s > dev_worst) {
+                dev_worst = s;
+                dev_worst_input = input;
+            }
+            if(s > worst) {
+                worst = s;
+                worst_dev = i + 1;
+                worst_input = input;
+            }
+        }
+        if(count == 0) {
+            continue;
+        }
+        qsort(dev_spreads, (size_t)count, sizeof(int), compare_int);
+        info_printf("bq noise chip %d: %d inputs, spread median %.2f mV, max %.2f mV (input %d)\n",
+            i + 1, count, dev_spreads[count / 2] / 100.0, dev_worst / 100.0, dev_worst_input);
+        total += count;
+    }
+    if(total == 0) {
+        info_printf("bq noise: no inputs above 0.5 V\n");
+        return NULL;
+    }
+    qsort(spreads, (size_t)total, sizeof(int), compare_int);
+    info_printf("bq noise: filter %s, %d of %d reads 20 ms apart, %d inputs: spread median %.2f mV, "
+        "mean %.2f, 90%% %.2f, max %.2f mV (chip %d input %d); 1 LSB = %.2f mV\n",
+        bq796xx_cell_filter ? "53 Hz" : "off", good, reads, total, spreads[total / 2] / 100.0,
+        (double)sum / total / 100.0, spreads[total * 9 / 10] / 100.0, worst / 100.0, worst_dev,
+        worst_input, BQ796XX_VCELL_UV_PER_LSB / 1000.0);
     return NULL;
 }
 
@@ -178,7 +302,8 @@ const char *bq796xx_cli(char *args) {
         "bq wake | s2a | tone <couplets> <+|-> | init <devices> [first address=1] | "
         "initr <devices> [first address=1] (from the far end of the chain) | "
         "w <b|s|rev|d<addr>> <reg hex> <byte hex>... | r <b|s|d<addr>> <reg hex> <count> [replies] | "
-        "cells [devices] | id [devices] | listen <ms> | raw [bytes] | cfg [name value] | stat | "
+        "cells [devices] | id [devices] | noise [reads=30, 2-50] [devices] (spread of each cell's readings) | "
+        "listen <ms> | raw [bytes] | cfg [name value] | stat | "
         "txtest <lead slots> [hold=1] (driver timing pattern for a scope) | "
         "bal [off|on] (what is being balanced; off stops it and keeps it off) | "
         "auto [0|1] (the automatic cycle; turn it off before sending anything else)";
@@ -270,6 +395,13 @@ const char *bq796xx_cli(char *args) {
             return "bq cells|id: 1-16 devices";
         }
         return strcmp(cmd, "cells") == 0 ? cli_cells((int)devices) : cli_id((int)devices);
+    } else if(strcmp(cmd, "noise") == 0) {
+        long reads = num_words >= 2 ? strtol(words[1], NULL, 0) : 30;
+        long devices = num_words >= 3 ? strtol(words[2], NULL, 0) : 8;
+        if(reads < 2 || reads > 50 || devices < 1 || devices > BQ796XX_MAX_DEVICES) {
+            return "bq noise: 2-50 reads, 1-16 devices";
+        }
+        return cli_noise((int)reads, (int)devices);
     } else if(strcmp(cmd, "listen") == 0 && num_words == 2) {
         long ms = strtol(words[1], NULL, 0);
         if(ms < 1 || ms > 1000) {
@@ -291,13 +423,25 @@ const char *bq796xx_cli(char *args) {
         return NULL;
     } else if(strcmp(cmd, "auto") == 0) {
         if(num_words >= 2) {
+            bool on;
+            if(strcmp(words[1], "1") == 0 || strcmp(words[1], "on") == 0) {
+                on = true;
+            } else if(strcmp(words[1], "0") == 0 || strcmp(words[1], "off") == 0) {
+                on = false;
+            } else {
+                return "bq auto: 0|1";
+            }
             // Nothing is left balancing on the chips' timers alone
             bq796xx_balancing_halt(&model);
-            bq796xx_auto = strtol(words[1], NULL, 0) != 0;
+            bq796xx_auto = on;
             // Whatever was done by hand, the cycle starts from a fresh wake
             bq796xx_link_reset();
         }
         info_printf("bq auto: %s, link %s\n", bq796xx_auto ? "on" : "off", bq796xx_link_state_name());
+        if(bq796xx_auto && (!bq796xx_cell_filter || !isosnoop_lag)) {
+            warning_printf("bq auto: running with%s%s off (bq cfg)\n", bq796xx_cell_filter ? "" : " the cell filter",
+                isosnoop_lag ? "" : " the receive lag");
+        }
         return NULL;
     } else if(strcmp(cmd, "raw") == 0) {
         // The symbols as the snooper saw them, 64 per line

@@ -65,6 +65,12 @@ int bq796xx_start_chain(int num_devices, int first_address, bool reverse);
 // experiments); bq796xx_link_reset() makes it wake the chain afresh.
 extern bool bq796xx_auto;
 void bq796xx_link_reset(void);
+
+// The cell filter (53 Hz low-pass in each chip), on unless switched off from
+// the console to compare; used from the next ADC start
+extern bool bq796xx_cell_filter;
+// Start (or restart) the cell ADC of every chip in the stack, continuously
+void bq796xx_start_adc(void);
 const char *bq796xx_link_state_name(void);
 
 // Balancing. The cycle does it by itself; these are for the console.

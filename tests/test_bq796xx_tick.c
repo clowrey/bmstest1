@@ -170,6 +170,33 @@ static struct {
     // it expects (CUST_CRC_HI/LO). While they differ FAULT_OTP[CUST_CRC] is set.
     uint16_t crc_rslt[NUM_MODULES], cust_crc[NUM_MODULES];
     uint8_t fault_otp[NUM_MODULES];
+    // The other fault registers read here: FAULT_SYS, FAULT_COMP_MISC,
+    // FAULT_PWR1-3. Flags in persistent_* come back after every clear (a
+    // broken chip; a reset doesn't help either). What a wake sets besides
+    // flags_on_wake (the pack's chips: SEC_DET, AVDD_OSC).
+    uint8_t fault_sys[NUM_MODULES], fault_misc[NUM_MODULES], fault_pwr[NUM_MODULES][3];
+    uint8_t persistent_otp[NUM_MODULES], persistent_misc[NUM_MODULES], persistent_pwr1[NUM_MODULES];
+    uint8_t otp_on_wake, pwr1_on_wake;
+    // The configuration bring_up writes, as each chip holds it, and a chip
+    // that misses the next ADC_CONF1 write (-1: none)
+    uint8_t gpio_conf[NUM_MODULES][4];
+    uint8_t adc_conf1_chip[NUM_MODULES];
+    int miss_adc_conf1_on;
+    // The cell filter: its cut-off (ADC_CONF1, customer OTP space, as last
+    // written to all), whether the running ADC filters and since when, and
+    // whether its buffer needs the stop (a GO with LPF_VCELL_EN 0) before the
+    // next filtered start; without it the chip flags LPF_FAIL
+    uint8_t adc_conf1;
+    bool lpf_on;
+    bool lpf_needs_stop;
+    uint32_t adc_started_us;
+    int lpf_restarts_without_stop; // a filtered start without the stop first
+    int reads_before_lpf_settled;  // cell reads within 5 ms of a filtered start
+    // SLEEP to ACTIVE: when the last tone went out, and the shortest time from
+    // a tone to the ADC start that followed it
+    uint32_t sleep_to_active_us;
+    bool start_after_wake_pending;
+    uint32_t shortest_wake_to_adc_us;
 
     // What the driver did
     int fault_resets, crc_writes;
@@ -205,11 +232,35 @@ static void chain_reset_chips(void) {
         chain.crc_rslt[p] = chain.cust_crc[p] = 0x31F3;
     }
     memset(chain.fault_otp, 0, sizeof(chain.fault_otp));
+    memset(chain.fault_sys, 0, sizeof(chain.fault_sys));
+    memset(chain.fault_misc, 0, sizeof(chain.fault_misc));
+    memset(chain.fault_pwr, 0, sizeof(chain.fault_pwr));
+    memset(chain.gpio_conf, 0, sizeof(chain.gpio_conf));
+    memset(chain.adc_conf1_chip, 0, sizeof(chain.adc_conf1_chip));
+    chain.adc_conf1 = 0;
+    chain.lpf_on = false;
+    chain.lpf_needs_stop = false;
 }
 
-// The chips' background CRC check: a mismatch sets the flag again at once
+// The chips' background checks: a CRC mismatch, or a persistent fault, sets
+// its flag again at once
 static void chain_check_crc(void) {
     for(int p=0; p<NUM_MODULES; p++) {
+        chain.fault_otp[p] |= chain.persistent_otp[p];
+        chain.fault_misc[p] |= chain.persistent_misc[p];
+        chain.fault_pwr[p][0] |= chain.persistent_pwr1[p];
+        if(chain.fault_otp[p]) {
+            chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_OTP;
+        }
+        if(chain.fault_misc[p]) {
+            chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_COMP_ADC;
+        }
+        if(chain.fault_pwr[p][0] || chain.fault_pwr[p][1] || chain.fault_pwr[p][2]) {
+            chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_PWR;
+        }
+        if(chain.fault_sys[p]) {
+            chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_SYS;
+        }
         if(chain.crc_rslt[p] != chain.cust_crc[p]) {
             chain.fault_otp[p] |= BQ796XX_FAULT_OTP_CUST_CRC;
             chain.fault_summary[p] |= BQ796XX_FAULT_SUMMARY_OTP;
@@ -346,6 +397,8 @@ static void chain_power_on(void) {
     chain.unmapped_input_mV = -14;
     chain.empty_input_mV = 450;
     chain.tsref_raw = TSREF_RAW;
+    chain.miss_adc_conf1_on = -1;
+    chain.shortest_wake_to_adc_us = UINT32_MAX;
 }
 
 // The ADC stops: the result registers keep what it last read
@@ -447,6 +500,21 @@ static uint8_t chip_register(int position, uint16_t reg) {
     }
     if(reg == BQ796XX_REG_FAULT_OTP) {
         return chain.fault_otp[position];
+    }
+    if(reg == BQ796XX_REG_FAULT_SYS) {
+        return chain.fault_sys[position];
+    }
+    if(reg == BQ796XX_REG_FAULT_COMP_MISC) {
+        return chain.fault_misc[position];
+    }
+    if(reg >= BQ796XX_REG_FAULT_PWR1 && reg < BQ796XX_REG_FAULT_PWR1 + 3) {
+        return chain.fault_pwr[position][reg - BQ796XX_REG_FAULT_PWR1];
+    }
+    if(reg == BQ796XX_REG_ADC_CONF1) {
+        return chain.adc_conf1_chip[position];
+    }
+    if(reg >= BQ796XX_REG_GPIO_CONF1 && reg < BQ796XX_REG_GPIO_CONF1 + 4) {
+        return chain.gpio_conf[position][reg - BQ796XX_REG_GPIO_CONF1];
     }
     if(reg == BQ796XX_REG_CUST_CRC_RSLT_HI || reg == BQ796XX_REG_CUST_CRC_RSLT_HI + 1) {
         put16(pair, (int16_t)chain.crc_rslt[position]);
@@ -569,12 +637,16 @@ static void chain_command(const uint8_t *frame, size_t len) {
             chain.fault_resets++;
             memset(chain.fault_summary, 0, sizeof(chain.fault_summary));
             memset(chain.fault_otp, 0, sizeof(chain.fault_otp));
+            memset(chain.fault_sys, 0, sizeof(chain.fault_sys));
+            memset(chain.fault_misc, 0, sizeof(chain.fault_misc));
+            memset(chain.fault_pwr, 0, sizeof(chain.fault_pwr));
             chain_check_crc();
         } else if(cmd.reg == BQ796XX_REG_GPIO_CONF1) {
             // In the customer OTP space: the computed CRC changes (to a
             // different value on each chip, as the pack's did)
             for(int p=0; p<NUM_MODULES; p++) {
                 chain.crc_rslt[p] = (uint16_t)(0x4A00 + p);
+                memcpy(chain.gpio_conf[p], cmd.data, cmd.len < 4 ? cmd.len : 4);
             }
             chain_check_crc();
         } else if(cmd.reg == BQ796XX_REG_CUST_CRC_HI && cmd.type == BQ796XX_REQ_SINGLE_WRITE && cmd.len == 2) {
@@ -584,13 +656,49 @@ static void chain_command(const uint8_t *frame, size_t len) {
                     chain.crc_writes++;
                 }
             }
+        } else if(cmd.reg == BQ796XX_REG_ADC_CONF1) {
+            // Also in the customer OTP space
+            chain.adc_conf1 = cmd.data[0];
+            for(int p=0; p<NUM_MODULES; p++) {
+                if(p == chain.miss_adc_conf1_on) {
+                    continue;
+                }
+                chain.adc_conf1_chip[p] = cmd.data[0];
+                chain.crc_rslt[p] = (uint16_t)(0x5B00 + p);
+            }
+            chain.miss_adc_conf1_on = -1;
+            chain_check_crc();
         } else if(cmd.reg == BQ796XX_REG_ADC_CTRL1) {
+            // Only a write with MAIN_GO does anything ("Writing 0 has no
+            // effect"); MAIN_MODE 0b00 stops, 0b10 runs continuously
+            bool lpf = (cmd.data[0] & BQ796XX_ADC_CTRL1_LPF_VCELL_EN) != 0;
+            int mode = (cmd.data[0] >> 1) & 3;
             if(chain.lose_adc_go > 0) {
                 chain.lose_adc_go--;
-            } else if(cmd.data[0] & 0x04) {
-                chain_adc_start();
-            } else {
+            } else if((cmd.data[0] & 0x04) && mode == 0) {
                 chain_adc_stop();
+                if(!lpf) {
+                    chain.lpf_needs_stop = false;
+                }
+            } else if(cmd.data[0] & 0x04) {
+                if(lpf && chain.lpf_needs_stop) {
+                    chain.lpf_restarts_without_stop++;
+                    for(int p=0; p<NUM_MODULES; p++) {
+                        chain.fault_misc[p] |= BQ796XX_FAULT_COMP_MISC_LPF_FAIL;
+                    }
+                    chain_check_crc();
+                }
+                chain.lpf_on = lpf;
+                chain.lpf_needs_stop = lpf;
+                chain.adc_started_us = now_us;
+                if(chain.start_after_wake_pending) {
+                    chain.start_after_wake_pending = false;
+                    uint32_t after = now_us - chain.sleep_to_active_us;
+                    if(after < chain.shortest_wake_to_adc_us) {
+                        chain.shortest_wake_to_adc_us = after;
+                    }
+                }
+                chain_adc_start();
             }
         }
         return;
@@ -608,6 +716,9 @@ static void chain_command(const uint8_t *frame, size_t len) {
     // The CRC check runs in the background all the time
     chain_check_crc();
     if(cmd.reg == BQ796XX_REG_VCELL16_HI) {
+        if(chain.adc_running && chain.lpf_on && now_us - chain.adc_started_us < 5000) {
+            chain.reads_before_lpf_settled++;
+        }
         for(int p=0; p<NUM_MODULES; p++) {
             if(chain.fault_summary[p]) {
                 chain.cell_reads_with_flags++;
@@ -651,9 +762,14 @@ void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
         chain.sleep_to_active_tones++;
         if(chain.awake && chain.asleep && !chain.miss_sleep_to_active) {
             chain.asleep = false;
+            chain.sleep_to_active_us = now_us;
+            chain.start_after_wake_pending = true;
             for(int p=0; p<NUM_MODULES; p++) {
                 chain.fault_summary[p] |= chain.flags_on_wake;
+                chain.fault_otp[p] |= chain.otp_on_wake;
+                chain.fault_pwr[p][0] |= chain.pwr1_on_wake;
             }
+            chain_check_crc();
             if(chain.adc_frozen && !chain.adc_stays_frozen) {
                 chain_adc_start();
             }
@@ -750,6 +866,7 @@ static int setup(void **state) {
     model.system_sm.state = SYSTEM_STATE_OPERATING;
     chain_power_on();
     bq796xx_auto = true;
+    bq796xx_cell_filter = true;
     bq796xx_link_reset();
     bq796xx_balancing_enable(&model, true);
     cells_stored = thermistors_stored = dies_stored = 0;
@@ -993,7 +1110,11 @@ static void test_slow_mode_sleeps_between_reads(void **state) {
 static void test_flags_a_wake_sets_are_cleared_before_the_reads(void **state) {
     (void)state;
     bring_up();
-    chain.flags_on_wake = 0x30;
+    // As the pack's chips: comm flags, a corrected OTP bit, AVDD_OSC (which the
+    // datasheet says to ignore after SLEEP to ACTIVE)
+    chain.flags_on_wake = BQ796XX_FAULT_SUMMARY_COMM;
+    chain.otp_on_wake = BQ796XX_FAULT_OTP_SEC_DET;
+    chain.pwr1_on_wake = BQ796XX_FAULT_PWR1_AVDD_OSC;
 
     model.system_sm.state = SYSTEM_STATE_INACTIVE;
     model.contactor_sm.state = CONTACTORS_STATE_OPEN;
@@ -1031,19 +1152,125 @@ static void test_each_chip_gets_its_customer_crc_after_bring_up(void **state) {
     assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
 }
 
+static void enter_slow_mode(void);
+
 // A CRC that changes later, not after our own writes, is a real fault: it is
-// not taken over, and stays flagged
+// not taken over, nothing more is stored, and the chain is started again
+// (a reset reloads OTP)
 static void test_a_customer_crc_change_later_is_not_taken_over(void **state) {
     (void)state;
     bring_up();
     ticks(8 * CYCLE);
-    int writes = chain.crc_writes;
+    int writes = chain.crc_writes, tones = chain.wake_tones;
 
     chain.crc_rslt[3] = 0x1111;
-    ticks(8 * CYCLE);
+    // (the cell read is only stored once the flag has been looked at)
+    int stored = cells_stored;
+    ticks(CYCLE);
+    assert_int_equal(cells_stored, stored);
     assert_int_equal(chain.crc_writes, writes);
-    assert_int_not_equal(chain.cust_crc[3], chain.crc_rslt[3]);
-    assert_true(chain.fault_otp[3] & BQ796XX_FAULT_OTP_CUST_CRC);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+
+    ticks(8 * CYCLE);
+    assert_true(chain.wake_tones > tones);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(chain.cust_crc[p], chain.crc_rslt[p]);
+    }
+    stored = cells_stored;
+    ticks(CYCLE);
+    assert_int_equal(cells_stored - stored, NUM_CELLS);
+}
+
+// A chip whose configuration didn't take (an ADC_CONF1 write lost) is not
+// given its CRC: the window closes, it is a fault, and the chain is started
+// again, after which every chip takes it
+static void test_a_chip_whose_configuration_didnt_take_keeps_its_crc_fault(void **state) {
+    (void)state;
+    chain.miss_adc_conf1_on = 2;
+    bring_up();
+    ticks(CYCLE);
+    assert_int_not_equal(chain.cust_crc[2], chain.crc_rslt[2]);
+    assert_int_equal(chain.cust_crc[1], chain.crc_rslt[1]);
+    assert_int_equal(chain.crc_writes, NUM_MODULES - 1);
+
+    int tones = chain.wake_tones;
+    ticks(12 * CYCLE);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+    assert_true(chain.wake_tones > tones);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(chain.adc_conf1_chip[p], BQ796XX_ADC_CONF1_LPF_VCELL_53HZ);
+        assert_int_equal(chain.cust_crc[p], chain.crc_rslt[p]);
+    }
+    int stored = cells_stored;
+    ticks(CYCLE);
+    assert_int_equal(cells_stored - stored, NUM_CELLS);
+}
+
+// An OTP block that didn't load (DED_DET) alongside bring_up's CRC flag: the
+// CRC is not taken over on that chip, and its readings are never used
+static void test_a_chip_with_a_bad_otp_load_is_never_read(void **state) {
+    (void)state;
+    chain.persistent_otp[1] = BQ796XX_FAULT_OTP_DED_DET;
+    for(int i=0; i<12 * CYCLE; i++) {
+        tick();
+    }
+    assert_int_equal(cells_stored, 0);
+    assert_int_equal(thermistors_stored, 0);
+    assert_int_not_equal(chain.cust_crc[1], chain.crc_rslt[1]);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+}
+
+// The cell filter failing its own check, or the ADC reference failing, stops
+// the readings until it clears; a chain restart is tried meanwhile
+static void test_a_chip_with_lpf_fail_or_a_reference_fault_is_not_read(void **state) {
+    (void)state;
+    bring_up();
+    ticks(CYCLE);
+    int tones = chain.wake_tones;
+
+    chain.persistent_misc[5] = BQ796XX_FAULT_COMP_MISC_LPF_FAIL;
+    int stored = cells_stored;
+    ticks(8 * CYCLE);
+    assert_int_equal(cells_stored, stored);
+    assert_true(chain.wake_tones > tones);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+
+    chain.persistent_misc[5] = 0;
+    ticks(4 * CYCLE);
+    stored = cells_stored;
+    ticks(CYCLE);
+    assert_int_equal(cells_stored - stored, NUM_CELLS);
+
+    chain.persistent_pwr1[0] = BQ796XX_FAULT_PWR1_REFHM_OPEN;
+    stored = cells_stored;
+    ticks(4 * CYCLE);
+    assert_int_equal(cells_stored, stored);
+}
+
+// A serious flag set while the chips slept is seen on the wake, before
+// anything is read: that cycle stores nothing
+static void test_a_flag_set_during_sleep_is_seen_on_the_wake(void **state) {
+    (void)state;
+    bring_up();
+    enter_slow_mode();
+    int stored = cells_stored;
+    assert_true(chain.asleep);
+
+    // While asleep: NEG5V_UV, which a clear would otherwise have hidden
+    chain.fault_pwr[4][1] = BQ796XX_FAULT_PWR2_NEG5V_UV;
+    chain.fault_summary[4] |= BQ796XX_FAULT_SUMMARY_PWR;
+    int tones = chain.wake_tones;
+    for(int i=0; i<2 * SLOW_CYCLE && chain.wake_tones == tones; i++) {
+        tick();
+    }
+    // Nothing was stored from that wake: the chain was started again (a reset
+    // clears the flag) before anything was read
+    assert_true(chain.wake_tones > tones);
+    assert_int_equal(cells_stored, stored);
+    assert_true(get_event_count(ERR_BMB_READ_ERROR) > 0);
+    // And then the readings come back
+    ticks(3 * CYCLE);
+    assert_true(cells_stored > stored);
 }
 
 // A flag a chip sets while awake is found and cleared within a cycle, and is
@@ -1157,6 +1384,48 @@ static void test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate(void **s
     assert_true(millis() - model.cell_voltages_millis < BMB3Y_SLOW_MODE_PERIOD_MS + 2000);
 }
 
+// The cells are read through the chips' 53 Hz filter, started cleanly (its
+// bit written 0 before each start) and settled before each read, on the first
+// bring_up and after every wake from sleep. Its setting changes the customer
+// CRC like GPIO_CONF, and is taken over the same way.
+static void test_cells_are_read_through_the_53hz_filter(void **state) {
+    (void)state;
+    bring_up();
+    assert_int_equal(chain.adc_conf1, BQ796XX_ADC_CONF1_LPF_VCELL_53HZ);
+    assert_true(chain.lpf_on);
+    for(int p=0; p<NUM_MODULES; p++) {
+        assert_int_equal(chain.cust_crc[p], chain.crc_rslt[p]);
+        assert_int_equal(chain.fault_otp[p], 0);
+    }
+
+    enter_slow_mode();
+    int tones = chain.sleep_to_active_tones, stored = cells_stored;
+    ticks(3 * SLOW_CYCLE);
+    assert_int_equal(chain.sleep_to_active_tones - tones, 3);
+    assert_int_equal(cells_stored - stored, 3 * NUM_CELLS);
+    assert_true(chain.lpf_on);
+    assert_int_equal(chain.lpf_restarts_without_stop, 0);
+    assert_int_equal(chain.reads_before_lpf_settled, 0);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+    // After each SLEEP to ACTIVE the ADC starts only once the tone has passed
+    // every chip (230 us plus a 30-pulse tone of up to 15 us each) and the top
+    // one's level shifters have settled (tAFE_SETTLE, 4 ms)
+    assert_true(chain.shortest_wake_to_adc_us != UINT32_MAX);
+    assert_true(chain.shortest_wake_to_adc_us >= NUM_MODULES * (230 + 30 * 15) + 4000);
+}
+
+// Switched off from the console, the next start runs without it
+static void test_the_cell_filter_can_be_switched_off(void **state) {
+    (void)state;
+    bq796xx_cell_filter = false;
+    bring_up();
+    assert_false(chain.lpf_on);
+    enter_slow_mode();
+    ticks(SLOW_CYCLE);
+    assert_false(chain.lpf_on);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
 static void test_an_adc_that_stays_frozen_after_sleep_is_not_trusted(void **state) {
     (void)state;
     bring_up();
@@ -1168,7 +1437,8 @@ static void test_an_adc_that_stays_frozen_after_sleep_is_not_trusted(void **stat
     // readings from before the sleep, with nothing in them to show it.
     chain.cell_offset_mV = 60;
     chain.adc_stays_frozen = true;
-    chain.lose_adc_go = 1;
+    // (a start is two writes: stop, then go)
+    chain.lose_adc_go = 2;
     int tones = chain.wake_tones;
     ticks_until_stored_after(last_good, 2 * SLOW_CYCLE);
     // The first readings stored after the sleep are the cells as they are
@@ -1786,9 +2056,15 @@ int main(void) {
         cmocka_unit_test_setup(test_no_cell_data_while_the_adc_has_none, setup),
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
         cmocka_unit_test_setup(test_flags_a_wake_sets_are_cleared_before_the_reads, setup),
+        cmocka_unit_test_setup(test_cells_are_read_through_the_53hz_filter, setup),
+        cmocka_unit_test_setup(test_the_cell_filter_can_be_switched_off, setup),
         cmocka_unit_test_setup(test_a_flag_set_while_awake_is_cleared_within_a_cycle, setup),
         cmocka_unit_test_setup(test_each_chip_gets_its_customer_crc_after_bring_up, setup),
         cmocka_unit_test_setup(test_a_customer_crc_change_later_is_not_taken_over, setup),
+        cmocka_unit_test_setup(test_a_chip_whose_configuration_didnt_take_keeps_its_crc_fault, setup),
+        cmocka_unit_test_setup(test_a_chip_with_a_bad_otp_load_is_never_read, setup),
+        cmocka_unit_test_setup(test_a_chip_with_lpf_fail_or_a_reference_fault_is_not_read, setup),
+        cmocka_unit_test_setup(test_a_flag_set_during_sleep_is_seen_on_the_wake, setup),
         cmocka_unit_test_setup(test_very_low_cells_shut_the_chips_down, setup),
         cmocka_unit_test_setup(test_a_chain_that_misses_the_wake_from_sleep_is_started_again_at_once, setup),
         cmocka_unit_test_setup(test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate, setup),

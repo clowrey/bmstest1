@@ -300,6 +300,11 @@ size_t bq796xx_phy_rx_raw(uint8_t *out, size_t max_len) {
 }
 
 void bq796xx_phy_get_stats(bq796xx_phy_stats_t *stats) {
+    // A stall latched since the last receive is counted now, not against the
+    // next transaction
+    if(isosnoop_rx_stalled()) {
+        rx_stalls++;
+    }
     stats->bytes = line.bytes;
     stats->byte_errors = line.byte_errors;
     stats->bad_groups = line.bad_groups;

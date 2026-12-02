@@ -199,6 +199,8 @@ static struct {
     uint32_t wake_timestep;
     uint8_t failed_cycles;
     bool cycle_failed;
+    uint32_t untrusted;   // chips whose fault flags failed this cycle
+
     int timestep_offset;
     int period_mask;
 } link = { .period_mask = 0x3f };
@@ -302,47 +304,121 @@ static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
 // through it, and the chips below it then flag FAULT_COMM3[FCOMM_DET]. The
 // frame layer copes with those marks, but now and then one costs a response:
 // on a pack in fast mode, 1.4 % of frames were damaged while the flags were
-// set, none with them cleared.
+// set, none with them cleared. So the flags are read, decoded, and cleared
+// right before each cycle's cell read and right after each wake from sleep
+// (before anything else is read, so a flag set while asleep is seen too).
 //
-// The flag that was always set is our own doing: bring_up writes GPIO_CONF,
-// which is in the CRC-covered customer OTP space, and a chip flags
-// FAULT_OTP[CUST_CRC] until CUST_CRC_HI/LO matches the CRC it computes
-// (SLUSF21A 6.3.6.4.4.1: "the host must update a new CRC value"). So, once
-// after each bring_up, a chip showing CUST_CRC is given the CRC it computed.
-// Only then: a CRC that changes at any other time is a real fault, and is left
-// to show. The wakes also leave comm flags; they and anything else are logged
-// when new and cleared, every cycle and right after each wake from sleep.
+// Most flags are only logged, once per bring_up: the wakes leave comm flags, a
+// corrected OTP bit (SEC_DET), AVDD_OSC ("please ignore it") and DRST. Some
+// say the chip's readings can't be trusted (SLUSF21A FAULT_OTP: "must not be
+// considered reliable"; DED_DET: the OTP block "is not loaded"; the ADC's
+// reference and charge pump; the cell filter's own check). A chip showing one
+// fails the cycle before anything is read and stored, and enough failed
+// cycles start the chain again: a reset reloads OTP and clears what a reset
+// can clear. One that stays keeps the readings from being refreshed, and the
+// staleness checks take it from there.
+//
+// The customer CRC: bring_up writes GPIO_CONF and ADC_CONF1, which are in the
+// CRC-covered customer OTP space, and a chip flags FAULT_OTP[CUST_CRC] until
+// CUST_CRC_HI/LO matches the CRC it computes (SLUSF21A 6.3.6.4.4.1: "the host
+// must update a new CRC value"). So for a few seconds after each bring_up, a
+// chip showing CUST_CRC, and nothing worse, whose configuration reads back as
+// written, is given the CRC it computed. A CRC that changes at any other time,
+// or on a chip whose configuration is not what was written, is a fault.
+
+#define FAULT_DETAIL_OTP  0 // FAULT_OTP
+#define FAULT_DETAIL_SYS  1 // FAULT_SYS
+#define FAULT_DETAIL_MISC 2 // FAULT_COMP_MISC
+#define FAULT_DETAIL_PWR1 3 // FAULT_PWR1-3
+#define FAULT_DETAIL_PWR2 4
+#define FAULT_DETAIL_PWR3 5
+#define FAULT_DETAILS     6
+
+// The flags that make a chip's readings untrustworthy (CUST_CRC is added
+// outside the takeover window)
+static const uint8_t serious_flags[FAULT_DETAILS] = {
+    [FAULT_DETAIL_OTP] = BQ796XX_FAULT_OTP_DED_DET | BQ796XX_FAULT_OTP_FACT_CRC |
+        BQ796XX_FAULT_OTP_CUSTLDERR | BQ796XX_FAULT_OTP_FACTLDERR | BQ796XX_FAULT_OTP_GBLOVERR,
+    [FAULT_DETAIL_MISC] = BQ796XX_FAULT_COMP_MISC_LPF_FAIL,
+    [FAULT_DETAIL_PWR1] = BQ796XX_FAULT_PWR1_CVSS_OPEN | BQ796XX_FAULT_PWR1_DVSS_OPEN |
+        BQ796XX_FAULT_PWR1_REFHM_OPEN | BQ796XX_FAULT_PWR1_AVDD_OV,
+    [FAULT_DETAIL_PWR2] = BQ796XX_FAULT_PWR2_REFH_OSC | BQ796XX_FAULT_PWR2_NEG5V_UV,
+};
+
+static const char *const fault_names[FAULT_DETAILS][8] = {
+    [FAULT_DETAIL_OTP] = {"GBLOVERR", "FACTLDERR", "CUSTLDERR", "FACT_CRC", "CUST_CRC", "SEC_DET", "DED_DET", "OTP bit 7"},
+    [FAULT_DETAIL_SYS] = {"TWARN", "TSHUT", "CTS", "CTL", "DRST", "GPIO", "SYS bit 6", "LFO"},
+    [FAULT_DETAIL_MISC] = {"LPF_FAIL", "COMP_ADC_ABORT", "MISC bit 2", "MISC bit 3", "MISC bit 4", "MISC bit 5", "MISC bit 6", "MISC bit 7"},
+    [FAULT_DETAIL_PWR1] = {"AVDD_OV", "AVDD_OSC", "DVDD_OV", "CVDD_OV", "CVDD_UV", "REFHM_OPEN", "DVSS_OPEN", "CVSS_OPEN"},
+    [FAULT_DETAIL_PWR2] = {"TSREF_OV", "TSREF_UV", "TSREF_OSC", "NEG5V_UV", "REFH_OSC", "PWR2 bit 5", "PWRBIST_FAIL", "PWR2 bit 7"},
+    [FAULT_DETAIL_PWR3] = {"AVDDUV_DRST", "PWR3 bit 1", "PWR3 bit 2", "PWR3 bit 3", "PWR3 bit 4", "PWR3 bit 5", "PWR3 bit 6", "PWR3 bit 7"},
+};
+// The summary bits without a register read here
+static const char *const summary_names[8] = {
+    "PWR", "SYS", "OVUV", "OTUT", "COMM", "OTP", "COMP_ADC", "PROT"
+};
+#define SUMMARY_ONLY (BQ796XX_FAULT_SUMMARY_PROT | BQ796XX_FAULT_SUMMARY_COMM | \
+    BQ796XX_FAULT_SUMMARY_OTUT | BQ796XX_FAULT_SUMMARY_OVUV)
+
+// What has been logged since bring_up, so a flag every wake sets is logged once
+static uint8_t logged_summary[NUM_MODULES];
+static uint8_t logged_detail[NUM_MODULES][FAULT_DETAILS];
+// When bring_up last ran: for CRC_ADOPT_MS after it a CUST_CRC flag is taken
+// to be its writes
+static bool crc_adopt_open;
+static millis_t crc_adopt_since;
+#define CRC_ADOPT_MS 3000
+
+// What bring_up writes into the customer OTP space, and so what a chip's
+// configuration must read back as before its CRC is taken over
+static const uint8_t gpio_conf_adc[4] = {0x12, 0x12, 0x12, 0x12};
 
 static void clear_faults(void) {
     const uint8_t all[2] = {0xFF, 0xFF};
     bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_FAULT_RST1, all, sizeof(all));
 }
 
-// The summaries last logged, so a flag that comes back every wake is only
-// logged once
-static uint8_t logged_fault_summary[NUM_MODULES];
-// Cycles left in which a CUST_CRC flag is taken to be bring_up's writes
-static int crc_adopt_cycles;
-#define CRC_ADOPT_CYCLES 4
-
-// Gives each chip whose CUST_CRC is flagged the CRC it computed. False if a
-// read failed.
-static bool adopt_customer_crc(const uint8_t *summary) {
-    uint8_t otp[NUM_MODULES];
-    if(!read_all(BQ796XX_REG_FAULT_OTP, 1, 0x0B00000000000000)) {
+// Reads one block of fault registers from every chip into column `first` on.
+// False if a chip didn't answer.
+static bool read_fault_detail(uint8_t detail[NUM_MODULES][FAULT_DETAILS], uint16_t reg, int first,
+        size_t count, uint64_t event_tag) {
+    if(!read_all(reg, count, event_tag)) {
         return false;
     }
     for(int position=0; position<NUM_MODULES; position++) {
-        otp[position] = (summary[position] & BQ796XX_FAULT_SUMMARY_OTP) ? replies[position].data[0] : 0;
+        memcpy(&detail[position][first], replies[position].data, count);
     }
-    if(!read_all(BQ796XX_REG_CUST_CRC_RSLT_HI, 2, 0x0C00000000000000)) {
-        return false;
+    return true;
+}
+
+// The chips (a bit each) whose customer configuration reads back as bring_up
+// wrote it: ADC_CONF1 at 0x0007 and GPIO_CONF1-4 at 0x000E-0x0011
+static uint32_t configuration_as_written(void) {
+    const size_t count = BQ796XX_REG_GPIO_CONF1 + 4 - BQ796XX_REG_ADC_CONF1;
+    if(!read_all(BQ796XX_REG_ADC_CONF1, count, 0x0E00000000000000)) {
+        return 0;
+    }
+    uint32_t ok = 0;
+    for(int position=0; position<NUM_MODULES; position++) {
+        const uint8_t *data = replies[position].data;
+        if(data[0] == BQ796XX_ADC_CONF1_LPF_VCELL_53HZ &&
+                memcmp(&data[BQ796XX_REG_GPIO_CONF1 - BQ796XX_REG_ADC_CONF1], gpio_conf_adc, 4) == 0) {
+            ok |= 1u << position;
+        }
+    }
+    return ok;
+}
+
+// Gives each chip in `chips` the CRC it computed
+static void adopt_customer_crc(uint32_t chips) {
+    if(!chips || !read_all(BQ796XX_REG_CUST_CRC_RSLT_HI, 2, 0x0C00000000000000)) {
+        return;
     }
     char text[NUM_MODULES * 10 + 1];
     size_t pos = 0;
     text[0] = 0;
     for(int position=0; position<NUM_MODULES; position++) {
-        if(!(otp[position] & BQ796XX_FAULT_OTP_CUST_CRC)) {
+        if(!(chips & (1u << position))) {
             continue;
         }
         bq796xx_write(BQ796XX_REQ_SINGLE_WRITE, (uint8_t)(BQ796XX_FIRST_ADDRESS + position),
@@ -350,45 +426,169 @@ static bool adopt_customer_crc(const uint8_t *summary) {
         pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %d:%02X%02X", position + 1,
             replies[position].data[0], replies[position].data[1]);
     }
-    if(pos) {
-        info_printf("BQ796xx customer CRC updated after configuration (chip:CRC):%s\n", text);
-    }
-    return true;
+    info_printf("BQ796xx customer CRC updated after configuration (chip:CRC):%s\n", text);
+    // Let the chips check the new value before their flags are cleared
+    sleep_us(BQ796XX_CRC_CHECK_US);
 }
 
-// Not part of the cycle's verdict: a failed read here is counted and left to
-// the next cycle
-static void check_faults(void) {
-    if(!read_all(BQ796XX_REG_FAULT_SUMMARY, 1, 0x0A00000000000000)) {
+// Logs the flags of one chip not logged since bring_up: `serious` ones as
+// errors, the rest as information
+static void log_new_flags(int position, uint8_t summary, const uint8_t *detail, const bool *have,
+        const uint8_t *serious) {
+    char text[200];
+    size_t pos = 0;
+    bool any_serious = false;
+    for(int d=0; d<FAULT_DETAILS; d++) {
+        uint8_t fresh = have[d] ? (uint8_t)(detail[d] & ~logged_detail[position][d]) : 0;
+        for(int bit=0; bit<8 && fresh; bit++) {
+            if((fresh & (1u << bit)) && pos < sizeof(text)) {
+                pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %s", fault_names[d][bit]);
+            }
+        }
+        if(have[d]) {
+            logged_detail[position][d] |= detail[d];
+        }
+        any_serious = any_serious || (serious[d] & fresh);
+    }
+    uint8_t fresh_summary = (uint8_t)(summary & SUMMARY_ONLY & ~logged_summary[position]);
+    for(int bit=0; bit<8; bit++) {
+        if((fresh_summary & (1u << bit)) && pos < sizeof(text)) {
+            pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %s", summary_names[bit]);
+        }
+    }
+    logged_summary[position] |= summary;
+    if(!pos) {
         return;
     }
+    if(any_serious) {
+        error_printf("BQ796xx chip %d fault flags (its readings are not used):%s\n", position + 1, text);
+    } else {
+        info_printf("BQ796xx chip %d fault flags (cleared):%s\n", position + 1, text);
+    }
+}
+
+// Reads, decodes, logs and clears the chips' fault flags, taking over the
+// customer CRC after bring_up. Returns the chips (a bit each) whose readings
+// can't be trusted. A failed read is counted, and treated as no flags: the
+// flags are cleared all the same, so they don't cost this cycle's reads, and
+// one that is real comes back.
+static uint32_t check_faults(void) {
     uint8_t summary[NUM_MODULES];
-    bool any = false, new_flags = false, otp = false;
+    if(!read_all(BQ796XX_REG_FAULT_SUMMARY, 1, 0x0A00000000000000)) {
+        clear_faults();
+        return 0;
+    }
+    uint8_t any = 0;
     for(int position=0; position<NUM_MODULES; position++) {
         summary[position] = replies[position].data[0];
-        any = any || summary[position] != 0;
-        otp = otp || (summary[position] & BQ796XX_FAULT_SUMMARY_OTP);
-        new_flags = new_flags || (summary[position] & ~logged_fault_summary[position]) != 0;
-    }
-    if(crc_adopt_cycles > 0) {
-        crc_adopt_cycles--;
-        if(otp && adopt_customer_crc(summary)) {
-            crc_adopt_cycles = 0;
-        }
+        any |= summary[position];
     }
     if(!any) {
-        return;
+        return 0;
     }
-    if(new_flags) {
-        char text[NUM_MODULES * 3 + 1];
-        size_t pos = 0;
+
+    uint8_t detail[NUM_MODULES][FAULT_DETAILS];
+    bool have[FAULT_DETAILS] = {false};
+    memset(detail, 0, sizeof(detail));
+    if(any & (BQ796XX_FAULT_SUMMARY_OTP | BQ796XX_FAULT_SUMMARY_SYS)) {
+        bool ok = read_fault_detail(detail, BQ796XX_REG_FAULT_OTP, FAULT_DETAIL_OTP, 2, 0x0B00000000000000);
+        have[FAULT_DETAIL_OTP] = have[FAULT_DETAIL_SYS] = ok;
+    }
+    if(any & BQ796XX_FAULT_SUMMARY_COMP_ADC) {
+        have[FAULT_DETAIL_MISC] = read_fault_detail(detail, BQ796XX_REG_FAULT_COMP_MISC, FAULT_DETAIL_MISC, 1,
+            0x0D00000000000000);
+    }
+    if(any & BQ796XX_FAULT_SUMMARY_PWR) {
+        bool ok = read_fault_detail(detail, BQ796XX_REG_FAULT_PWR1, FAULT_DETAIL_PWR1, 3, 0x0D00000000000000);
+        have[FAULT_DETAIL_PWR1] = have[FAULT_DETAIL_PWR2] = have[FAULT_DETAIL_PWR3] = ok;
+    }
+
+    // The customer CRC, after bring_up: chips showing CUST_CRC and no worse
+    // OTP flag, whose configuration is as written
+    bool adopting = crc_adopt_open && millis_recent_enough(crc_adopt_since, CRC_ADOPT_MS);
+    if(adopting && have[FAULT_DETAIL_OTP]) {
+        uint32_t candidates = 0;
         for(int position=0; position<NUM_MODULES; position++) {
-            logged_fault_summary[position] |= summary[position];
-            pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %02X", summary[position]);
+            uint8_t otp = detail[position][FAULT_DETAIL_OTP];
+            if((otp & BQ796XX_FAULT_OTP_CUST_CRC) && !(otp & serious_flags[FAULT_DETAIL_OTP])) {
+                candidates |= 1u << position;
+            }
         }
-        info_printf("BQ796xx fault flags (FAULT_SUMMARY per chip, cleared):%s\n", text);
+        if(candidates) {
+            uint32_t as_written = configuration_as_written();
+            if(candidates & ~as_written) {
+                error_printf("BQ796xx: configuration doesn't read back as written on chips 0x%02lx: "
+                    "their customer CRC is not taken over\n", (unsigned long)(candidates & ~as_written));
+            }
+            adopt_customer_crc(candidates & as_written);
+        }
+    }
+
+    uint32_t untrusted = 0;
+    for(int position=0; position<NUM_MODULES; position++) {
+        uint8_t serious[FAULT_DETAILS];
+        memcpy(serious, serious_flags, sizeof(serious));
+        if(!adopting) {
+            // Not bring_up's own doing: a CRC mismatch is a fault. (Within
+            // the window a chip not taken over yet gets another try.)
+            serious[FAULT_DETAIL_OTP] |= BQ796XX_FAULT_OTP_CUST_CRC;
+        }
+        bool bad = false;
+        for(int d=0; d<FAULT_DETAILS; d++) {
+            bad = bad || (have[d] && (detail[position][d] & serious[d]));
+        }
+        // bring_up's CUST_CRC is not a flag to log
+        uint8_t otp = detail[position][FAULT_DETAIL_OTP];
+        if(adopting) {
+            detail[position][FAULT_DETAIL_OTP] &= (uint8_t)~BQ796XX_FAULT_OTP_CUST_CRC;
+        }
+        log_new_flags(position, summary[position], detail[position], have, serious);
+        detail[position][FAULT_DETAIL_OTP] = otp;
+        if(bad) {
+            untrusted |= 1u << position;
+            count_bms_event(ERR_BMB_READ_ERROR, 0x0F00000000000000 | ((uint64_t)position << 48) |
+                ((uint64_t)detail[position][FAULT_DETAIL_OTP] << 32) |
+                ((uint64_t)detail[position][FAULT_DETAIL_MISC] << 24) |
+                ((uint64_t)detail[position][FAULT_DETAIL_PWR1] << 16) |
+                ((uint64_t)detail[position][FAULT_DETAIL_PWR2] << 8) |
+                (uint64_t)summary[position]);
+        }
     }
     clear_faults();
+    return untrusted;
+}
+
+// --- Cell filter ---
+//
+// Unfiltered, each cell reading is one conversion: on a pack, 50 reads spread
+// by 3.05 mV per cell (median), 4.8 mV at worst; with the filter, 0.57 and
+// 0.76 mV. With the filter on, a reading is the average of about the last
+// 19 ms. A start reaches the cells a time step before they are read (after a
+// wake from sleep too, once the level shifters have settled), and the filter
+// starts from its first conversion rather than from zero, so it has settled by
+// then.
+//
+// The datasheet (SLUSF21A 6.3.2.1.3.1) asks for LPF_VCELL_EN and MAIN_GO to be
+// written 0 before the ADC is started again with the filter on, or its filter
+// diagnostic can flag LPF_FAIL. A control setting only takes with a GO, so the
+// stop is a GO with the ADC stopped and the filter bit 0, then the start.
+
+bool bq796xx_cell_filter = true;
+
+// When the ADC was last started. A cycle's cell read normally comes a time
+// step later; one that comes sooner (a step that ran long) waits until the
+// filter has had LPF_SETTLE_US, a few of its time constants (3 ms at 53 Hz).
+static uint32_t adc_started_us;
+#define LPF_SETTLE_US 5000
+
+void bq796xx_start_adc(void) {
+    uint8_t go = BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS;
+    if(bq796xx_cell_filter) {
+        go |= BQ796XX_ADC_CTRL1_LPF_VCELL_EN;
+    }
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_STOP);
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, go);
+    adc_started_us = bq796xx_phy_now_us();
 }
 
 // Address the chain and set it converting. True if every device answers.
@@ -400,16 +600,20 @@ static bool bring_up(void) {
         return false;
     }
 
-    // The thermistor reference, every GPIO as an ADC input, and the cell ADC
-    // running continuously. The reset flag every wake sets is cleared so that
-    // a later reset shows.
-    const uint8_t gpio_adc[4] = {0x12, 0x12, 0x12, 0x12};
+    // The thermistor reference, every GPIO as an ADC input, the cell filter's
+    // cut-off, and the cell ADC running continuously. The reset flag every
+    // wake sets is cleared so that a later reset shows.
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CONTROL2, BQ796XX_CONTROL2_TSREF_EN);
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_GPIO_CONF1, gpio_adc, sizeof(gpio_adc));
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    sleep_us(BQ796XX_TSREF_START_US);
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_GPIO_CONF1, gpio_conf_adc, sizeof(gpio_conf_adc));
+    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CONF1, BQ796XX_ADC_CONF1_LPF_VCELL_53HZ);
+    bq796xx_start_adc();
     clear_faults();
-    // GPIO_CONF changed the customer CRC: see "Fault flags"
-    crc_adopt_cycles = CRC_ADOPT_CYCLES;
+    // GPIO_CONF and ADC_CONF1 changed the customer CRC: see "Fault flags"
+    crc_adopt_open = true;
+    crc_adopt_since = millis();
+    memset(logged_summary, 0, sizeof(logged_summary));
+    memset(logged_detail, 0, sizeof(logged_detail));
     return true;
 }
 
@@ -797,20 +1001,23 @@ static bool wake_from_sleep(void) {
     const uint8_t zeros[8] = {0};
     uint32_t tone_us = bq796xx_phy_now_us();
     bq796xx_phy_send_tone(true, BQ796XX_TONE_SLEEP_TO_ACTIVE);
-    // Up to 230us per device to pass the tone on
-    sleep_us(250 * NUM_MODULES);
+    // Each chip passes the tone on to the next
+    sleep_us(BQ796XX_SLP2ACT_HOP_US * NUM_MODULES);
     bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_OTP_ECC_DATAIN1, zeros, 8);
     bq796xx_read(BQ796XX_REQ_STACK_READ, 0, BQ796XX_REG_OTP_ECC_DATAIN1, 8, dummy, NUM_MODULES);
     // The top chip entered ACTIVE last
-    uint32_t settle_us = 250 * NUM_MODULES + BQ796XX_AFE_SETTLE_US + 500;
+    uint32_t settle_us = BQ796XX_SLP2ACT_HOP_US * NUM_MODULES + BQ796XX_AFE_SETTLE_US + 500;
     uint32_t since_us = bq796xx_phy_now_us() - tone_us;
     if(since_us < settle_us) {
         sleep_us(settle_us - since_us);
     }
-    bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    bq796xx_start_adc();
     // The flags the wake sets would mark this cycle's responses (see "Fault
-    // flags"): clear them before the reads
-    clear_faults();
+    // flags"): read and clear them before the reads, which also shows any
+    // flag set while asleep
+    if(check_faults()) {
+        return false;
+    }
 
     if(!read_all(BQ796XX_REG_DEV_STAT, 1, 0x0800000000000000)) {
         return false;
@@ -902,6 +1109,7 @@ void bq796xx_tick(bms_model_t *model) {
             // the ADCs have settled and converted
             link.timestep_offset = (link.timestep_offset - step) & period_mask;
             link.cycle_failed = false;
+            link.untrusted = 0;
         } else {
             link.state = LINK_DOWN;
         }
@@ -910,6 +1118,7 @@ void bq796xx_tick(bms_model_t *model) {
 
     if(step == STEP_START) {
         link.cycle_failed = false;
+        link.untrusted = 0;
         if(link.state == LINK_DOWN || link.state == LINK_SHUTDOWN) {
             // (the tone resets the chips, their balancing registers included)
             bq796xx_send_wake();
@@ -933,22 +1142,30 @@ void bq796xx_tick(bms_model_t *model) {
     }
 
     if(step == STEP_CELLS) {
-        // These readings were taken with whatever the chips were last told
-        // to balance
-        model->balancing_active = balance_skews_readings();
-        if(!read_cells(model)) {
+        // A chip whose flags say its readings can't be trusted fails the
+        // whole cycle before anything is stored (see "Fault flags")
+        link.untrusted = check_faults();
+        if(link.untrusted) {
             link.cycle_failed = true;
+        } else {
+            // These readings were taken with whatever the chips were last
+            // told to balance
+            model->balancing_active = balance_skews_readings();
+            uint32_t since_us = bq796xx_phy_now_us() - adc_started_us;
+            if(since_us < LPF_SETTLE_US) {
+                sleep_us(LPF_SETTLE_US - since_us);
+            }
+            if(!read_cells(model)) {
+                link.cycle_failed = true;
+            }
         }
     } else if(step == STEP_THERMISTORS) {
-        if(!read_thermistors(model)) {
+        if(link.untrusted || !read_thermistors(model)) {
             link.cycle_failed = true;
         }
     } else if(step == STEP_DIE_TEMPS) {
-        if(!read_die_temperatures(model)) {
+        if(link.untrusted || !read_die_temperatures(model)) {
             link.cycle_failed = true;
-        }
-        if(!link.cycle_failed) {
-            check_faults();
         }
 
         if(link.cycle_failed) {
