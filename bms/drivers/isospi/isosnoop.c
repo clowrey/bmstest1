@@ -204,12 +204,15 @@ bool isosnoop_rx_stalled(void) {
 }
 
 // Reading right behind the DMA: on a pack, a reply the controller decoded as it
-// arrived was lost, while the same bytes dumped from the ring a moment later
-// decoded fine. So a byte read at the head of the ring can be one the DMA hasn't
-// finished writing yet. With isosnoop_lag the reader keeps HEAD_LAG bytes
-// behind the head while it is moving, and takes the rest once it has stood
-// still for HEAD_SETTLE_US (a burst has ended), so nothing waits for the next one.
-bool isosnoop_lag = false;
+// arrived was lost about every 50s in fast mode, while the same bytes dumped
+// from the ring a moment later decoded fine. So a byte read at the head of the
+// ring can be one the DMA hasn't finished writing yet. The reader keeps
+// HEAD_LAG bytes behind the head while it is moving, and takes the rest once
+// it has stood still for HEAD_SETTLE_US (a burst has ended), so nothing waits
+// for the next one. (Reading the ring as volatile, with the recheck below in
+// front, also made it go away, but only by its timing: the margin is kept on
+// purpose. 20 min in fast mode, 34560 frames: none bad, either way.)
+bool isosnoop_lag = true;
 #define HEAD_LAG 2
 #define HEAD_SETTLE_US 4
 static uint32_t head_addr, head_since_us;
