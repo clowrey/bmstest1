@@ -202,6 +202,13 @@ static const char *cmd_restart(char *args) {
     return request(SYSTEM_REQUEST_STOP, ~0u);
 }
 
+// Operator fault reset: the next tick clears the FATAL events if every one's
+// condition has gone, and logs what it cleared or why it refused
+static const char *cmd_fault_clear(char *args) {
+    (void)args;
+    return request(SYSTEM_REQUEST_FAULT_RESET, IN(FAULT));
+}
+
 static const char *cmd_calibrate(char *args) {
     static const struct {
         const char *mode;
@@ -416,6 +423,7 @@ static const cli_command_t commands[] = {
     {"run", NULL, cmd_run, "request operating mode (from inactive)"},
     {"stop", NULL, cmd_stop, "request inactive mode (from operating)"},
     {"restart", NULL, cmd_restart, "request inactive mode from any state (used by reflash_bms.sh)"},
+    {"fault_clear", NULL, cmd_fault_clear, "leave FAULT for inactive if every fatal event's condition has gone (contactors stay open)"},
     {"calibrate", "long|short|online|isolation", cmd_calibrate, "contactor (offline), online or isolation zero calibration"},
     {"nvm_format", "yes", cmd_nvm_format, "wipe the saved settings (only when they can't be read)"},
     {"ekf", NULL, cmd_ekf, "EKF constants and state"},
