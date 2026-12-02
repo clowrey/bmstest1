@@ -160,8 +160,14 @@ static struct {
     bool adc_stays_frozen; // the ADC doesn't carry on after SLEEP to ACTIVE
     bool miss_sleep_to_active; // the chips don't hear SLEEP to ACTIVE tones
     bool hot;              // every chip's die is above 105C: balancing paused, timers stopped
+    // Fault flags (FAULT_SUMMARY), and the flags every chip sets on each SLEEP
+    // to ACTIVE (as the pack's do: a corrected OTP bit and comm bits, 0x30)
+    uint8_t fault_summary[NUM_MODULES];
+    uint8_t flags_on_wake;
 
     // What the driver did
+    int fault_resets;
+    int cell_reads_with_flags; // cell reads answered while a chip had a flag set (marked responses)
     int wake_tones, sleep_to_active_tones, sleeps, shutdowns, commands;
     int commands_while_not_ready;
     int bal_go, bal_go_lost, refusals;
@@ -415,6 +421,9 @@ static uint8_t chip_register(int position, uint16_t reg) {
     if(reg == BQ796XX_REG_DEV_STAT) {
         return chain.adc_running ? BQ796XX_DEV_STAT_MAIN_RUN : 0;
     }
+    if(reg == BQ796XX_REG_FAULT_SUMMARY) {
+        return chain.fault_summary[position];
+    }
     if(reg == BQ796XX_REG_DIR0_ADDR || reg == BQ796XX_REG_DIR1_ADDR) {
         return chain.address[position];
     }
@@ -527,6 +536,10 @@ static void chain_command(const uint8_t *frame, size_t len) {
             }
         } else if(cmd.reg == BQ796XX_REG_COMM_CTRL) {
             chain.next_to_address = -1;
+        } else if(cmd.reg == BQ796XX_REG_FAULT_RST1 && cmd.type == BQ796XX_REQ_STACK_WRITE &&
+                cmd.len == 2 && cmd.data[0] == 0xFF && cmd.data[1] == 0xFF) {
+            chain.fault_resets++;
+            memset(chain.fault_summary, 0, sizeof(chain.fault_summary));
         } else if(cmd.reg == BQ796XX_REG_ADC_CTRL1) {
             if(chain.lose_adc_go > 0) {
                 chain.lose_adc_go--;
@@ -548,6 +561,14 @@ static void chain_command(const uint8_t *frame, size_t len) {
         return;
     }
     size_t count = (size_t)cmd.data[0] + 1;
+    if(cmd.reg == BQ796XX_REG_VCELL16_HI) {
+        for(int p=0; p<NUM_MODULES; p++) {
+            if(chain.fault_summary[p]) {
+                chain.cell_reads_with_flags++;
+                break;
+            }
+        }
+    }
     for(int p=chain.top_position; p>=0; p--) {
         if(p == chain.silent_position || !chain.addressed[p]) {
             break;
@@ -584,6 +605,9 @@ void bq796xx_phy_send_tone(bool positive, unsigned int couplets) {
         chain.sleep_to_active_tones++;
         if(chain.awake && chain.asleep && !chain.miss_sleep_to_active) {
             chain.asleep = false;
+            for(int p=0; p<NUM_MODULES; p++) {
+                chain.fault_summary[p] |= chain.flags_on_wake;
+            }
             if(chain.adc_frozen && !chain.adc_stays_frozen) {
                 chain_adc_start();
             }
@@ -915,6 +939,48 @@ static void test_slow_mode_sleeps_between_reads(void **state) {
     ticks(4 * CYCLE);
     assert_int_equal(cells_stored - stored, 4 * NUM_CELLS);
     assert_true(millis() - model.cell_voltages_millis < CYCLE * TIMESTEP_PERIOD_MS);
+}
+
+// The flags every wake from sleep sets are cleared before that cycle's reads,
+// so its responses aren't marked (on the pack, marked responses were sometimes
+// lost)
+static void test_flags_a_wake_sets_are_cleared_before_the_reads(void **state) {
+    (void)state;
+    bring_up();
+    chain.flags_on_wake = 0x30;
+
+    model.system_sm.state = SYSTEM_STATE_INACTIVE;
+    model.contactor_sm.state = CONTACTORS_STATE_OPEN;
+    bms_event_slots[ERR_CELL_VOLTAGE_LOW].level = LEVEL_WARNING;
+    ticks(CYCLE);
+    assert_true(model.cell_voltage_slow_mode);
+
+    int tones = chain.sleep_to_active_tones, stored = cells_stored;
+    ticks(3 * SLOW_CYCLE);
+    assert_int_equal(chain.sleep_to_active_tones - tones, 3);
+    assert_int_equal(cells_stored - stored, 3 * NUM_CELLS);
+    assert_int_equal(chain.cell_reads_with_flags, 0);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+}
+
+// A flag a chip sets while awake is found and cleared within a cycle, and is
+// not an error
+static void test_a_flag_set_while_awake_is_cleared_within_a_cycle(void **state) {
+    (void)state;
+    bring_up();
+    ticks(CYCLE);
+    int resets = chain.fault_resets;
+
+    chain.fault_summary[2] = 0x02;
+    ticks(CYCLE);
+    assert_int_equal(chain.fault_summary[2], 0);
+    assert_true(chain.fault_resets > resets);
+    assert_int_equal(get_event_count(ERR_BMB_READ_ERROR), 0);
+
+    // Nothing set: nothing written
+    resets = chain.fault_resets;
+    ticks(2 * CYCLE);
+    assert_int_equal(chain.fault_resets, resets);
 }
 
 static void test_very_low_cells_shut_the_chips_down(void **state) {
@@ -1636,6 +1702,8 @@ int main(void) {
         cmocka_unit_test_setup(test_a_cell_where_the_profile_has_none_is_flagged, setup),
         cmocka_unit_test_setup(test_no_cell_data_while_the_adc_has_none, setup),
         cmocka_unit_test_setup(test_slow_mode_sleeps_between_reads, setup),
+        cmocka_unit_test_setup(test_flags_a_wake_sets_are_cleared_before_the_reads, setup),
+        cmocka_unit_test_setup(test_a_flag_set_while_awake_is_cleared_within_a_cycle, setup),
         cmocka_unit_test_setup(test_very_low_cells_shut_the_chips_down, setup),
         cmocka_unit_test_setup(test_a_chain_that_misses_the_wake_from_sleep_is_started_again_at_once, setup),
         cmocka_unit_test_setup(test_a_slow_cycle_that_fails_is_dealt_with_at_the_fast_rate, setup),

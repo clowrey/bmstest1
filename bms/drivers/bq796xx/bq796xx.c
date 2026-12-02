@@ -260,6 +260,55 @@ static bool read_all(uint16_t reg, size_t count, uint64_t event_tag) {
     return true;
 }
 
+// --- Fault flags ---
+//
+// With fault reporting on (DEV_CONF[FCOMM_EN], the reset default), a chip
+// with any fault flag set marks the address bytes of every response passing
+// through it. The frame layer copes with those marks, but now and then one
+// costs a response: on a pack, with the flags set, 1 stack read in 150 came
+// back short and 10 of ~1350 frames were damaged; with the flags cleared, 0 in
+// 150 and 0 frames. The chips set some flags by themselves after each wake
+// (a corrected OTP bit, and comm bits that look like the tones'), and
+// bring_up's clear was the only one. So they are cleared after every wake from
+// sleep too, and every cycle the summary is read, logged when it shows
+// something new, and cleared.
+
+static void clear_faults(void) {
+    const uint8_t all[2] = {0xFF, 0xFF};
+    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_FAULT_RST1, all, sizeof(all));
+}
+
+// The summaries last logged, so a flag that comes back every wake is only
+// logged once
+static uint8_t logged_fault_summary[NUM_MODULES];
+
+// Not part of the cycle's verdict: a failed read here is counted and left to
+// the next cycle
+static void check_faults(void) {
+    if(!read_all(BQ796XX_REG_FAULT_SUMMARY, 1, 0x0A00000000000000)) {
+        return;
+    }
+    bool any = false, new_flags = false;
+    for(int position=0; position<NUM_MODULES; position++) {
+        uint8_t summary = replies[position].data[0];
+        any = any || summary != 0;
+        new_flags = new_flags || (summary & ~logged_fault_summary[position]) != 0;
+    }
+    if(!any) {
+        return;
+    }
+    if(new_flags) {
+        char text[NUM_MODULES * 3 + 1];
+        size_t pos = 0;
+        for(int position=0; position<NUM_MODULES; position++) {
+            logged_fault_summary[position] |= replies[position].data[0];
+            pos += (size_t)snprintf(&text[pos], sizeof(text) - pos, " %02X", replies[position].data[0]);
+        }
+        info_printf("BQ796xx fault flags (FAULT_SUMMARY per chip, cleared):%s\n", text);
+    }
+    clear_faults();
+}
+
 // Address the chain and set it converting. True if every device answers.
 static bool bring_up(void) {
     int n = bq796xx_address_chain(NUM_MODULES, BQ796XX_FIRST_ADDRESS, BQ796XX_REVERSE);
@@ -273,11 +322,10 @@ static bool bring_up(void) {
     // running continuously. The reset flag every wake sets is cleared so that
     // a later reset shows.
     const uint8_t gpio_adc[4] = {0x12, 0x12, 0x12, 0x12};
-    const uint8_t clear_faults[2] = {0xFF, 0xFF};
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_CONTROL2, BQ796XX_CONTROL2_TSREF_EN);
     bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_GPIO_CONF1, gpio_adc, sizeof(gpio_adc));
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
-    bq796xx_write(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_FAULT_RST1, clear_faults, sizeof(clear_faults));
+    clear_faults();
     return true;
 }
 
@@ -676,6 +724,9 @@ static bool wake_from_sleep(void) {
         sleep_us(settle_us - since_us);
     }
     bq796xx_write_byte(BQ796XX_REQ_STACK_WRITE, 0, BQ796XX_REG_ADC_CTRL1, BQ796XX_ADC_CTRL1_MAIN_CONTINUOUS);
+    // The flags the wake sets would mark this cycle's responses (see "Fault
+    // flags"): clear them before the reads
+    clear_faults();
 
     if(!read_all(BQ796XX_REG_DEV_STAT, 1, 0x0800000000000000)) {
         return false;
@@ -811,6 +862,9 @@ void bq796xx_tick(bms_model_t *model) {
     } else if(step == STEP_DIE_TEMPS) {
         if(!read_die_temperatures(model)) {
             link.cycle_failed = true;
+        }
+        if(!link.cycle_failed) {
+            check_faults();
         }
 
         if(link.cycle_failed) {
