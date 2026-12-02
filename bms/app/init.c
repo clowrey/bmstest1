@@ -25,6 +25,9 @@
 #include "bms.h"
 #include "sys/logging/logging.h"
 #include "pico/stdlib.h"
+#ifdef BMS_PCS
+#include "drivers/pcs/pcs.h"
+#endif
 #include <math.h>
 
 ina228_t ina228_dev = {0};
@@ -104,6 +107,9 @@ static void init_comms() {
     init_hmi_serial();
 
     init_inverter();
+#ifdef BMS_PCS
+    pcs_init();
+#endif
 }
 
 static void init_model() {

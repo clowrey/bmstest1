@@ -12,20 +12,27 @@
 .wrap
 
 % c-sdk {
-static inline void bq796xx_tx_program_init(PIO pio, uint sm, uint tx_pin_base, float clkdiv) {
+// Pins (idle, driven by the PIO) and program, without starting a state
+// machine: `sm` only sets the pin directions, so it must not be running yet
+static inline pio_sm_config bq796xx_tx_program_load(PIO pio, uint sm, uint tx_pin_base, float clkdiv, uint *offset) {
     pio_sm_set_pins_with_mask(pio, sm, 0, 3u << tx_pin_base);
     pio_gpio_init(pio, tx_pin_base);
     pio_gpio_init(pio, tx_pin_base + 1);
     pio_sm_set_consecutive_pindirs(pio, sm, tx_pin_base, 2, true);
 
-    uint offset = pio_add_program(pio, &bq796xx_tx_program);
-    pio_sm_config c = bq796xx_tx_program_get_default_config(offset);
+    *offset = pio_add_program(pio, &bq796xx_tx_program);
+    pio_sm_config c = bq796xx_tx_program_get_default_config(*offset);
     sm_config_set_out_pins(&c, tx_pin_base, 2);
     // First slot in the low bits, refill after 16 slots
     sm_config_set_out_shift(&c, true, true, 32);
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
     sm_config_set_clkdiv(&c, clkdiv);
+    return c;
+}
 
+static inline void bq796xx_tx_program_init(PIO pio, uint sm, uint tx_pin_base, float clkdiv) {
+    uint offset;
+    pio_sm_config c = bq796xx_tx_program_load(pio, sm, tx_pin_base, clkdiv, &offset);
     pio_sm_init(pio, sm, offset, &c);
     pio_sm_set_enabled(pio, sm, true);
 }

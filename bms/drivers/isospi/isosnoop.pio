@@ -99,6 +99,11 @@ timer_loop:
 % c-sdk {
 // this is a raw helper function for use by the user which sets up the GPIO output, and configures the SM to output on a particular pin
 
+// The sampler (SM0) as set up, so it can be put back after another program
+// has used SM0 (the BQ796xx transmitter shares it: see isosnoop_pause)
+uint isosnoop_sampler_offset;
+pio_sm_config isosnoop_sampler_config;
+
 void isosnoop_pio_setup(PIO pio, uint rx_pin_base, uint sampling_pin, uint timer_disable_pin) {
     // only referenced by the commented-out diagnostic code below
     (void)sampling_pin;
@@ -145,6 +150,8 @@ void isosnoop_pio_setup(PIO pio, uint rx_pin_base, uint sampling_pin, uint timer
     sm_config_set_clkdiv_int_frac8(&c, 1, 0);
 
     pio_sm_init(pio, 0, offset, &c);
+    isosnoop_sampler_offset = offset;
+    isosnoop_sampler_config = c;
 
     ////
 

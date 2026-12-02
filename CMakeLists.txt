@@ -151,6 +151,18 @@ if(BMS_ISOSNOOP)
     add_compile_definitions(BMS_ISOSNOOP=1)
 endif()
 
+# The Tesla PCS on its IPC CAN (rev1 boards with JP30-JP35 fitted): listens,
+# decodes, and lets the console drive its enable lines. A second can2040 (see
+# config/allocations.h for where it goes).
+option(BMS_PCS "Tesla PCS on its IPC CAN (experimental)" OFF)
+if(BMS_PCS)
+    add_compile_definitions(BMS_PCS=1)
+    target_sources(bms PRIVATE bms/drivers/pcs/pcs.c bms/drivers/pcs/pcs_frames.c bms/drivers/pcs/pcs_merge.c)
+    # Core 1 runs the PCS CAN loop from RAM and never uses flash
+    target_compile_definitions(bms PRIVATE PICO_FLASH_ASSUME_CORE1_SAFE=1)
+    message(STATUS "PCS: IPC CAN on")
+endif()
+
 # For a pack whose isoSPI pair reaches the board the other way round (see
 # bms/drivers/isospi/isospi_polarity.h). Build the supervisor with it too.
 option(ISOSPI_INVERT "Invert the isoSPI pulse polarity" OFF)

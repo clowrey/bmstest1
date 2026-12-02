@@ -13,6 +13,10 @@ size_t isosnoop_read(uint8_t *out, size_t max_len);
 // DMA fell behind, so pulses on the line went unseen). Clears the flag.
 #include <stdbool.h>
 bool isosnoop_rx_stalled(void);
+// Stop the sampler so another program can use its state machine, and put it
+// back (see isosnoop.c)
+void isosnoop_pause(void);
+void isosnoop_resume(void);
 // Copy out what has been received since the last flush, without consuming it
 // (for a diagnostic dump); returns the number of bytes
 size_t isosnoop_copy_since_flush(uint8_t *out, size_t max_len);

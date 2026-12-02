@@ -652,6 +652,18 @@ target_include_directories(test_bq796xx_frame PRIVATE
 )
 add_test(NAME test_bq796xx_frame COMMAND ${MEMORY_CHECK} test_bq796xx_frame)
 
+# The Tesla PCS's frames, decoded (BMS_PCS)
+add_executable(test_pcs_frames
+    test_pcs_frames.c
+    ../bms/drivers/pcs/pcs_frames.c
+)
+target_link_libraries(test_pcs_frames PRIVATE cmocka)
+target_include_directories(test_pcs_frames PRIVATE
+    ${cmocka_SOURCE_DIR}/include
+    ../bms
+)
+add_test(NAME test_pcs_frames COMMAND ${MEMORY_CHECK} test_pcs_frames)
+
 # The BQ796xx read and balancing cycle against a simulated daisy chain, with
 # the board on either end of it. Once with a stand-in for the balancing state
 # machine that asks for what each test wants, once with the real one.

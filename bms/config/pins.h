@@ -24,6 +24,20 @@
 #define PIN_CAN_TX 19
 #define PIN_CAN_RX 20
 
+// The Tesla PCS on the penthouse connector J6 (rev1 boards, experimental
+// jumpers JP30-JP34; JP35 gives it 3.3 V on J6 pin 29). Its IPC CAN is logic
+// level, and the schematic names the lines from the PCS side: its TX
+// ("PCS IPC CAN TX", J6 pin 6) is our RX; found on the pack, where pin 6 is
+// driven high at idle and pin 5 floats.
+#define PIN_PCS_DCDC 33          // JP30, J6 pin 1
+#define PIN_PCS_IPC_FROM_PCS 34  // JP33, J6 pin 6, "PCS IPC CAN TX": the PCS sends
+#define PIN_PCS_IPC_TO_PCS 35    // JP32, J6 pin 5, "PCS IPC CAN RX": the PCS listens
+// can2040's own TX: not wired to the PCS but merged onto pin 5 by core 1 (see
+// drivers/pcs/pcs_merge.c). Only test point TP23 is on it.
+#define PIN_PCS_CAN_TX_INTERNAL 32
+#define PIN_PCS_ENABLE 36      // JP31, J6 pin 2
+#define PIN_PCS_CHARGE 37      // JP34, J6 pin 15
+
 #define PIN_INTERCAN_TX 4
 #define PIN_INTERCAN_RX 5
 

@@ -81,7 +81,16 @@ static void usb_vbus_sense_poll(void) {
 
 #include <stdbool.h>
 
+#ifdef BMS_PCS
+#include "drivers/pcs/pcs.h"
+#endif
+
 void core1_entry() {
+#ifdef BMS_PCS
+    // Core 1 closes the PCS's IPC CAN loop, from RAM, and never touches flash
+    // (so no flash_safe_execute lockout: PICO_FLASH_ASSUME_CORE1_SAFE)
+    pcs_merge_core1();
+#endif
     flash_safe_execute_core_init();
     while(true) {
         // just sleep for now

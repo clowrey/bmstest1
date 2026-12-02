@@ -18,6 +18,9 @@
 #include "sys/logging/logging.h"
 
 #include "pico/stdlib.h"
+#ifdef BMS_PCS
+#include "drivers/pcs/pcs.h"
+#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -244,6 +247,12 @@ static const char *cmd_ekf(char *args) {
     return NULL;
 }
 
+#ifdef BMS_PCS
+static const char *cmd_pcs(char *args) {
+    return pcs_cli(args);
+}
+#endif
+
 static const char *cmd_version(char *args) {
     (void)args;
     info_printf("Firmware %s\n", bms_build_version);
@@ -424,6 +433,9 @@ static const cli_command_t commands[] = {
     {"ina", NULL, cmd_ina, "INA228/INA237/INA238 current, charge, temperatures and sampling stats"},
 #ifdef BMS_BMB_BQ796XX
     {"bq", "<subcommand>", cmd_bq, "BQ796xx daisy chain by hand (bq alone lists the subcommands)"},
+#endif
+#ifdef BMS_PCS
+    {"pcs", "<subcommand>", cmd_pcs, "Tesla PCS on its IPC CAN (pcs alone shows its state)"},
 #endif
     {"cells_raw", NULL, cmd_cells_raw, "last reading of every BMB channel (* = in the cell map)"},
     {"temps", NULL, cmd_temps, "every BMB thermistor channel (#n = in the profile) and die temperature"},

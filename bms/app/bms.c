@@ -37,6 +37,9 @@
 #include "hardware/watchdog.h"
 #include "pico/stdlib.h"
 #include "../vendor/littlefs/lfs.h"
+#ifdef BMS_PCS
+#include "drivers/pcs/pcs.h"
+#endif
 
 #include <stdio.h>
 
@@ -311,6 +314,9 @@ void bms_tick() {
     bq796xx_tick(&model);
 #else
     bmb3y_tick(&model);
+#endif
+#ifdef BMS_PCS
+    pcs_tick(&model);
 #endif
 
     timings[2] = time_us_32();

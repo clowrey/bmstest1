@@ -20,8 +20,15 @@
 #error "ISOSPI_LISTEN_ONLY is for the Tesla BMB driver; the BQ796xx driver always transmits"
 #endif
 
-#define TX_PIO ISOSPI_MASTER_PIO
-#define TX_SM 0
+// (see config/allocations.h: with BMS_PCS it shares the snooper's PIO, and
+// borrows the sampler's state machine for each transmission)
+#define TX_PIO BQ796XX_TX_PIO
+#define TX_SM BQ796XX_TX_SM
+
+#if BQ796XX_TX_SHARES_SNOOPER
+static uint tx_offset;
+static pio_sm_config tx_config;
+#endif
 
 // Pin codes: bit 0 is the driver enable, bit 1 the driver data. Which data
 // level is the positive pulse was found on the bench: with the driver data
@@ -57,16 +64,32 @@ static uint32_t rx_stalls;
 static bool have_held_symbol;
 static uint8_t held_symbol;
 
+static void set_tx_clkdiv(float clkdiv) {
+#if BQ796XX_TX_SHARES_SNOOPER
+    // Taken up at the next transmission (the state machine is the sampler's
+    // in between)
+    sm_config_set_clkdiv(&tx_config, clkdiv);
+#else
+    pio_sm_set_clkdiv(TX_PIO, TX_SM, clkdiv);
+#endif
+}
+
 void bq796xx_phy_update_timing(void) {
     float slot_ns = (float)bq796xx_phy_config.slot_ns_x16 / 16.0f;
     float clkdiv = (float)clock_get_hz(clk_sys) * slot_ns / 1e9f;
-    pio_sm_set_clkdiv(TX_PIO, TX_SM, clkdiv);
+    set_tx_clkdiv(clkdiv);
 }
 
 void bq796xx_phy_setup(unsigned int tx_pin_base, unsigned int rx_pin_base,
                        unsigned int snoop_sampling_pin, unsigned int snoop_timer_disable_pin) {
     float slot_ns = (float)bq796xx_phy_config.slot_ns_x16 / 16.0f;
-    bq796xx_tx_program_init(TX_PIO, TX_SM, tx_pin_base, (float)clock_get_hz(clk_sys) * slot_ns / 1e9f);
+    float clkdiv = (float)clock_get_hz(clk_sys) * slot_ns / 1e9f;
+#if BQ796XX_TX_SHARES_SNOOPER
+    // Loaded before the snooper starts its sampler on the same state machine
+    tx_config = bq796xx_tx_program_load(TX_PIO, TX_SM, tx_pin_base, clkdiv, &tx_offset);
+#else
+    bq796xx_tx_program_init(TX_PIO, TX_SM, tx_pin_base, clkdiv);
+#endif
     tx_dma = dma_claim_unused_channel(true);
 
     isosnoop_setup(rx_pin_base, snoop_sampling_pin, snoop_timer_disable_pin);
@@ -136,7 +159,24 @@ static void put_byte(uint8_t byte, bool start_of_frame) {
 }
 
 // Clock the prepared slots out and wait until the last has gone
+static void transmit_words(void);
+
 static void transmit(void) {
+#if BQ796XX_TX_SHARES_SNOOPER
+    // The pins keep their idle code from the last transmission while the
+    // sampler has the state machine
+    isosnoop_pause();
+    pio_sm_init(TX_PIO, TX_SM, tx_offset, &tx_config);
+    pio_sm_set_enabled(TX_PIO, TX_SM, true);
+    transmit_words();
+    pio_sm_set_enabled(TX_PIO, TX_SM, false);
+    isosnoop_resume();
+#else
+    transmit_words();
+#endif
+}
+
+static void transmit_words(void) {
     // A final idle word, so the driver is off when the state machine stalls
     size_t num_words = (num_slots + SLOTS_PER_WORD - 1) / SLOTS_PER_WORD + 1;
 
@@ -215,7 +255,7 @@ unsigned int bq796xx_phy_send_test(int lead_slots, bool hold, unsigned int *half
 
     uint16_t saved = bq796xx_phy_config.slot_ns_x16;
     bq796xx_phy_config.slot_ns_x16 = (uint16_t)(slot_ps * 16u / 1000u); // for transmit's timeout
-    pio_sm_set_clkdiv(TX_PIO, TX_SM, clkdiv);
+    set_tx_clkdiv(clkdiv);
     transmit();
     bq796xx_phy_config.slot_ns_x16 = saved;
     bq796xx_phy_update_timing();

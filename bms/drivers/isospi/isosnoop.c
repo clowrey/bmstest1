@@ -1,4 +1,5 @@
 #include "isosnoop.h"
+#include "config/allocations.h"
 #include "isosnoop.pio.h"
 
 #include "config/allocations.h"
@@ -39,6 +40,20 @@ void isosnoop_setup(uint rx_pin_base, uint sampling_pin, uint timer_disable_pin)
     dma_chan = dma_channel_hw_addr(dma_channel_rx);
     last_write_addr = dma_chan->write_addr;
     //uint32_t buf_end = (uint32_t)(read_buffer + sizeof(read_buffer));
+}
+
+// The BQ796xx transmitter borrows the sampler's state machine for each
+// transmission (with BMS_PCS, see config/allocations.h): its replies only
+// start a chain delay after the command has gone, so nothing is missed but our
+// own echo. The edge detectors and the gap timer keep running.
+void isosnoop_pause(void) {
+    pio_sm_set_enabled(ISOSNOOP_PIO, ISOSNOOP_SM, false);
+}
+
+void isosnoop_resume(void) {
+    pio_sm_set_enabled(ISOSNOOP_PIO, ISOSNOOP_SM, false);
+    pio_sm_init(ISOSNOOP_PIO, ISOSNOOP_SM, isosnoop_sampler_offset, &isosnoop_sampler_config);
+    pio_sm_set_enabled(ISOSNOOP_PIO, ISOSNOOP_SM, true);
 }
 
 void isosnoop_dma_setup(PIO pio, uint sm) {
